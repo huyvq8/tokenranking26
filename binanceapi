@@ -1,0 +1,520 @@
+1. Tài liệu chính thức (bắt buộc đọc)
+
+👉 Binance Futures API (USDT-M):
+
+https://binance-docs.github.io/apidocs/futures/en/
+
+👉 Endpoint quan trọng:
+
+New Order:
+
+POST /fapi/v1/order
+
+Query position:
+
+GET /fapi/v2/positionRisk
+⚙️ 2. Các kiểu TP/SL trong Binance
+❗ Binance KHÔNG có TP/SL “native theo %”
+
+👉 Bạn phải:
+
+Tự tính ra price
+
+Hoặc dùng PnL trigger (gián tiếp)
+
+🧩 3. Cách đặt TP/SL chuẩn (thực tế dùng)
+🟢 Cách 1 — TP/SL theo GIÁ (phổ biến nhất)
+🎯 Ví dụ:
+
+Entry LONG: 0.76
+
+TP: 0.80
+
+SL: 0.735
+
+📌 TP (TAKE_PROFIT_MARKET)
+POST /fapi/v1/order
+
+{
+  "symbol": "SIRENUSDT",
+  "side": "SELL",
+  "type": "TAKE_PROFIT_MARKET",
+  "stopPrice": 0.80,
+  "closePosition": true
+}
+📌 SL (STOP_MARKET)
+{
+  "symbol": "SIRENUSDT",
+  "side": "SELL",
+  "type": "STOP_MARKET",
+  "stopPrice": 0.735,
+  "closePosition": true
+}
+🔥 Giải thích:
+
+closePosition: true → đóng toàn bộ position
+
+side: SELL vì bạn đang LONG
+
+🟡 Cách 2 — TP/SL theo % (tự tính)
+🎯 Ví dụ:
+
+Entry: 0.76
+
+TP: +5%
+
+SL: -3%
+
+👉 Tính:
+tpPrice = entry * 1.05 = 0.798
+slPrice = entry * 0.97 = 0.737
+
+👉 Sau đó gọi API giống cách 1
+
+🟣 Cách 3 — TP theo PnL (% tài khoản / vị thế)
+
+👉 Binance không hỗ trợ trực tiếp
+→ bạn phải:
+
+Bước:
+
+Lấy position:
+
+GET /fapi/v2/positionRisk
+
+Tính PnL:
+
+pnl = unrealizedProfit
+roi = pnl / margin
+
+Nếu đạt:
+
+if (roi >= 0.3) → close position
+🔵 Cách 4 — Trailing Stop (rất mạnh)
+{
+  "symbol": "SIRENUSDT",
+  "side": "SELL",
+  "type": "TRAILING_STOP_MARKET",
+  "callbackRate": 1.5
+}
+
+👉 Nghĩa là:
+
+Giá đi lên → trailing theo
+
+Giảm 1.5% → chốt
+
+🧠 4. Kiến trúc chuẩn (Trading Lab Pro style)
+🧩 Flow chuẩn:
+1. OPEN POSITION
+2. SET TP (price hoặc %)
+3. SET SL
+4. TRACK PnL realtime
+5. OPTIONAL:
+   - move SL (breakeven)
+   - trailing
+🧱 5. Code mẫu NodeJS (production-ready)
+const axios = require('axios');
+const crypto = require('crypto');
+
+const API_KEY = 'xxx';
+const SECRET = 'xxx';
+
+function sign(query) {
+  return crypto
+    .createHmac('sha256', SECRET)
+    .update(query)
+    .digest('hex');
+}
+
+async function placeOrder(params) {
+  const query = new URLSearchParams({
+    ...params,
+    timestamp: Date.now()
+  }).toString();
+
+  const signature = sign(query);
+
+  return axios.post(
+    `https://fapi.binance.com/fapi/v1/order?${query}&signature=${signature}`,
+    {},
+    {
+      headers: { 'X-MBX-APIKEY': API_KEY }
+    }
+  );
+}
+📌 6. Best Practice (quan trọng)
+✅ Nên:
+
+Dùng:
+
+STOP_MARKET cho SL
+
+TAKE_PROFIT_MARKET cho TP
+
+Set:
+
+reduceOnly: true (tránh mở ngược)
+
+❗ Tránh:
+
+TP/SL bằng LIMIT (dễ miss fill)
+
+Không set SL (rất nguy hiểm với 20x)
+
+---
+
+🔧 7. Lệnh đã nhận nhưng không có TP/SL trên sàn — nguyên nhân thường gặp
+
+- Gửi thừa tham số: với TAKE_PROFIT_MARKET / STOP_MARKET + closePosition=true chỉ cần: symbol, side, type, stopPrice, closePosition. Thêm positionSide chỉ khi Hedge Mode (bắt buộc). Không gửi workingType, newOrderRespType, quantity, reduceOnly → tránh lỗi -1106 "Parameter sent when not required".
+- stopPrice sai format: phải theo PRICE_FILTER (tickSize) của symbol — (stopPrice - minPrice) % tickSize == 0. Làm tròn đúng tickSize trước khi gửi.
+- Vị thế chưa kịp ghi nhận: đặt TP/SL ngay sau lệnh MARKET đôi khi bị từ chối. Nên delay 0.3–0.5s sau khi MARKET fill rồi mới gọi đặt TP/SL.
+- Kiểm tra log: nếu TP/SL không hiện trên app, xem log Worker (hoặc console) tìm dòng "TAKE_PROFIT_MARKET failed" / "STOP_MARKET failed" — message sẽ có mã lỗi Binance (vd. -1106, -1111) để đối chiếu tài liệu.
+- **Lỗi -4120 "Order type not supported for this endpoint. Please use the Algo Order API endpoints instead":** Binance đã chuyển lệnh điều kiện (STOP_MARKET, TAKE_PROFIT_MARKET, TRAILING_STOP_MARKET) sang **Algo Order API**. Phải dùng: **POST /fapi/v1/algoOrder** để tạo (algoType=CONDITIONAL, type=..., **triggerPrice** thay cho stopPrice, closePosition=true); **GET /fapi/v1/allAlgoOrders** để xem; **DELETE /fapi/v1/algoOrder** (algoId) để hủy. Trading Lab Pro đã chuyển sang dùng Algo Order API cho TP/SL và cập nhật TP/SL.
+
+
+Trên Futures API, thông thường bạn phải làm theo flow:
+
+Bước 1: mở lệnh
+
+Bước 2: tạo lệnh TP riêng
+
+Bước 3: tạo lệnh SL riêng
+
+Không phải 1 lệnh entry là đủ.
+
+Cách đúng để API tạo ra TP và SL nhìn thấy được
+Bước 1: Mở vị thế
+
+Ví dụ LONG:
+
+POST /fapi/v1/order
+{
+  "symbol": "SIRENUSDT",
+  "side": "BUY",
+  "type": "MARKET",
+  "quantity": "100",
+  "positionSide": "LONG"
+}
+Bước 2: Tạo lệnh TP riêng
+POST /fapi/v1/order
+{
+  "symbol": "SIRENUSDT",
+  "side": "SELL",
+  "type": "TAKE_PROFIT_MARKET",
+  "stopPrice": "0.8000",
+  "closePosition": "true",
+  "positionSide": "LONG",
+  "workingType": "MARK_PRICE"
+}
+Bước 3: Tạo lệnh SL riêng
+POST /fapi/v1/order
+{
+  "symbol": "SIRENUSDT",
+  "side": "SELL",
+  "type": "STOP_MARKET",
+  "stopPrice": "0.7350",
+  "closePosition": "true",
+  "positionSide": "LONG",
+  "workingType": "MARK_PRICE"
+}
+
+Sau đó bạn mới thấy 2 lệnh điều kiện tương ứng.
+
+Với SHORT thì đảo chiều lại
+
+Nếu mở SHORT:
+
+Entry SHORT
+{
+  "symbol": "SIRENUSDT",
+  "side": "SELL",
+  "type": "MARKET",
+  "quantity": "100",
+  "positionSide": "SHORT"
+}
+TP SHORT
+{
+  "symbol": "SIRENUSDT",
+  "side": "BUY",
+  "type": "TAKE_PROFIT_MARKET",
+  "stopPrice": "0.7000",
+  "closePosition": "true",
+  "positionSide": "SHORT",
+  "workingType": "MARK_PRICE"
+}
+SL SHORT
+{
+  "symbol": "SIRENUSDT",
+  "side": "BUY",
+  "type": "STOP_MARKET",
+  "stopPrice": "0.7800",
+  "closePosition": "true",
+  "positionSide": "SHORT",
+  "workingType": "MARK_PRICE"
+}
+Điểm rất hay sai
+1. Sai positionSide
+
+Nếu tài khoản đang bật Hedge Mode mà bạn không truyền:
+
+positionSide: LONG
+
+hoặc positionSide: SHORT
+
+thì lệnh TP/SL có thể không gắn đúng phía vị thế.
+
+2. Sai side
+
+LONG thì TP/SL là SELL
+SHORT thì TP/SL là BUY
+
+3. Dùng quantity lẫn với closePosition=true
+
+Với STOP_MARKET hoặc TAKE_PROFIT_MARKET kiểu đóng toàn bộ vị thế, thường dùng:
+
+closePosition=true
+
+và không nên trộn lung tung với logic quantity nếu bạn đang muốn đóng full.
+
+4. Đặt giá kích hoạt sai hướng
+
+Ví dụ LONG:
+
+TP phải ở trên giá hiện tại
+
+SL phải ở dưới giá hiện tại
+
+Nếu đặt ngược, Binance có thể báo lỗi hoặc không hoạt động như bạn nghĩ.
+
+5. Bạn đang nhìn nhầm tab trên app
+
+TP/SL điều kiện thường xuất hiện ở:
+
+Open Orders / Lệnh chờ
+
+hoặc mục Conditional / Stop Orders
+
+Không phải lúc nào cũng hiện ngay giống “vị thế có TP/SL đính kèm” như khi thao tác tay trên app.
+
+TP/SL theo % hoặc theo vị thế
+
+API không có kiểu:
+
+“TP = +5%”
+
+“SL = -3%”
+
+“đóng khi ROI = 20%”
+
+Bạn phải tự đổi ra stopPrice.
+
+Ví dụ LONG entry 0.762:
+
+TP 5%:
+0.762 * 1.05 = 0.8001
+
+SL 3%:
+0.762 * 0.97 = 0.73914
+
+Rồi gửi 2 lệnh condition với stopPrice tương ứng.
+
+📌 8. TP, SL và Trailing Stop — gọi độc lập (bắt buộc)
+
+Cả ba loại đều là lệnh điều kiện riêng, mỗi loại một lần gọi API:
+
+- Bước 1: Mở vị thế (MARKET).
+- Bước 2: Tạo lệnh TP riêng — POST /fapi/v1/order với type=TAKE_PROFIT_MARKET.
+- Bước 3: Tạo lệnh SL riêng — POST /fapi/v1/order với type=STOP_MARKET.
+- Bước 4 (tùy chọn): Nếu dùng Trailing Stop thay cho TP cố định — POST /fapi/v1/order với type=TRAILING_STOP_MARKET (callbackRate bắt buộc). Lưu ý: TRAILING_STOP_MARKET không dùng closePosition=true, phải gửi quantity.
+
+Không có “một lệnh vừa entry vừa TP vừa SL”. Mỗi thứ một lệnh.
+
+🧠 9. Hệ thống thông minh quyết định: TP+SL cố định hay Trailing Stop
+
+Có hai cách bảo vệ lợi nhuận / giới hạn lỗ:
+
+- Cách A — TP cố định + SL: TAKE_PROFIT_MARKET (stopPrice) + STOP_MARKET (stopPrice). Phù hợp khi có mục tiêu giá rõ (theo strategy), thị trường sideway hoặc balanced.
+- Cách B — Trailing Stop + SL: TRAILING_STOP_MARKET (callbackRate %) + STOP_MARKET (stopPrice). Phù hợp khi muốn “để lời chạy” trong trend mạnh (vd. regime high_momentum).
+
+Quy tắc quyết định (Trading Lab Pro):
+
+- Nếu bật “dùng Trailing Stop” và (regime = high_momentum hoặc cấu hình “trailing mọi lúc”): đặt TRAILING_STOP_MARKET + STOP_MARKET (không đặt TAKE_PROFIT_MARKET).
+- Ngược lại: đặt TAKE_PROFIT_MARKET + STOP_MARKET như bình thường.
+
+Chỉ dùng một trong hai: hoặc (TP + SL) hoặc (Trailing + SL) cho cùng một vị thế, tránh đặt cả ba (TP + SL + Trailing) vì khi một lệnh khớp thì vị thế đóng, lệnh kia bị hủy.
+
+Cấu hình .env (Trading Lab Pro):
+
+- BINANCE_USE_TRAILING_STOP=false — bật true để cho phép dùng Trailing thay TP cố định khi điều kiện thỏa.
+- BINANCE_TRAILING_CALLBACK_PCT=1.5 — % callback (0.1–10). 1.5 = giá giảm 1.5% so với đỉnh (LONG) thì chốt.
+- BINANCE_TRAILING_ONLY_MOMENTUM=true — true = chỉ dùng Trailing khi regime=high_momentum; false = dùng Trailing mọi lúc (nếu USE_TRAILING_STOP=true).
+
+📌 10. Khi tình huống thay đổi: update TP/SL trên vị thế cũ hay tạo lệnh mới? — Cái nào giảm thiệt hại tốt hơn?
+
+Nên: cập nhật (update) TP, SL, Trailing Stop ngay trên các vị thế cũ — không tạo thêm lệnh/vị thế mới.
+
+- Update trên vị thế cũ = hủy lệnh điều kiện cũ (TP/SL/Trailing) trên sàn, rồi đặt lại lệnh điều kiện mới với giá mới (stopPrice / callbackRate). Vẫn một vị thế, chỉ thay đổi mức bảo vệ.
+- Tạo lệnh mới = mở thêm vị thế mới (hoặc thêm lệnh điều kiện chồng chéo). Tăng exposure, dễ trùng TP/SL, khó kiểm soát.
+
+Lợi ích của update (hủy cũ + đặt lại) so với để nguyên hoặc mở thêm:
+
+- Giảm thiệt hại: kéo SL về breakeven khi đã có lời → khóa “không lỗ”; thắt chặt SL khi nến/hình thái xấu → cắt lỗ sớm hơn.
+- Tối ưu lời: nới TP khi trend mạnh; hoặc dùng trailing để “để lời chạy” thay vì chốt sớm ở mức cố định.
+- Một vị thế, một bộ TP/SL rõ ràng, tránh nhiều lệnh điều kiện chồng chéo hoặc nhiều position cùng symbol.
+
+Cách làm kỹ thuật (Trading Lab Pro):
+
+1. Lấy danh sách lệnh mở theo symbol (GET /fapi/v1/openOrders).
+2. Hủy các lệnh điều kiện thuộc vị thế đó (TAKE_PROFIT_MARKET, STOP_MARKET, TRAILING_STOP_MARKET) — DELETE /fapi/v1/order theo orderId.
+3. Đặt lại TAKE_PROFIT_MARKET và STOP_MARKET (mức mới) cho đúng vị thế; nếu trước đó dùng Trailing thì có thể đặt lại TRAILING_STOP_MARKET với callbackRate mới.
+4. Cập nhật DB (SL/TP mới) để checker và báo cáo đồng bộ.
+
+Hệ thống thông minh (pattern + AI) đã gợi ý new_sl, new_tp; khi có gợi ý thì nên update trên sàn như trên thay vì mở vị thế mới.
+
+📌 11. Kiểm tra lệnh cũ đang hoạt động và can thiệp / đóng chủ động trước thời hạn
+
+Hệ thống có thể:
+
+- Kiểm tra các lệnh (vị thế) đang mở mỗi chu kỳ Worker: so giá với SL/TP → đóng nếu chạm; hoặc gợi ý cập nhật TP/SL theo pattern/AI rồi hủy cũ đặt lại trên sàn.
+- Can thiệp khi cần: cập nhật TP/SL (mục 10) hoặc đóng chủ động trước khi TP/SL kích hoạt.
+
+Đóng chủ động trước thời hạn (không cần chờ TP/SL):
+
+- Theo thời gian giữ: nếu cấu hình MAX_HOLD_HOURS > 0, mọi vị thế đã mở quá N giờ sẽ được đóng tại giá thị trường (tránh giữ qua đêm / qua ngày quá lâu).
+- Theo regime: nếu PROACTIVE_CLOSE_IF_RISK_OFF=true, vị thế long sẽ được đóng khi regime = risk_off (thị trường rủi ro); short có thể đóng khi regime = high_momentum (short đi ngược xu hướng). Giúp giảm thiệt hại khi điều kiện thị trường đảo chiều.
+
+Cấu hình .env:
+
+- MAX_HOLD_HOURS=0 — 0 = tắt. Ví dụ 24 = đóng mọi vị thế giữ quá 24 giờ.
+- PROACTIVE_CLOSE_IF_RISK_OFF=false — bật true để đóng long khi regime risk_off (và short khi high_momentum).
+
+Flow chuẩn để bot hoạt động đúng
+
+Đây là flow nên dùng:
+
+Cách an toàn
+
+Gửi lệnh entry
+
+Kiểm tra entry đã FILLED
+
+Lấy position hiện tại
+
+Tạo TP
+
+Tạo SL
+
+Lưu lại orderId của TP và SL
+
+Khi một lệnh khớp, hủy lệnh còn lại
+
+Bước 7 rất quan trọng để tránh:
+
+TP khớp xong nhưng SL vẫn treo
+
+Hoặc ngược lại
+
+Ví dụ Node.js rất sát thực tế
+const crypto = require("crypto");
+const axios = require("axios");
+
+const API_KEY = process.env.BINANCE_KEY;
+const API_SECRET = process.env.BINANCE_SECRET;
+const BASE_URL = "https://fapi.binance.com";
+
+function sign(queryString) {
+  return crypto.createHmac("sha256", API_SECRET).update(queryString).digest("hex");
+}
+
+async function signedRequest(method, path, params = {}) {
+  const query = new URLSearchParams({
+    ...params,
+    timestamp: Date.now().toString(),
+  }).toString();
+
+  const signature = sign(query);
+  const url = `${BASE_URL}${path}?${query}&signature=${signature}`;
+
+  const res = await axios({
+    method,
+    url,
+    headers: {
+      "X-MBX-APIKEY": API_KEY,
+    },
+  });
+
+  return res.data;
+}
+
+async function openLongWithTpSl() {
+  const symbol = "SIRENUSDT";
+  const quantity = "100";
+  const tpPrice = "0.8000";
+  const slPrice = "0.7350";
+
+  // 1) Open LONG
+  const entry = await signedRequest("POST", "/fapi/v1/order", {
+    symbol,
+    side: "BUY",
+    type: "MARKET",
+    quantity,
+    positionSide: "LONG",
+  });
+
+  console.log("ENTRY:", entry);
+
+  // 2) TP
+  const tp = await signedRequest("POST", "/fapi/v1/order", {
+    symbol,
+    side: "SELL",
+    type: "TAKE_PROFIT_MARKET",
+    stopPrice: tpPrice,
+    closePosition: "true",
+    positionSide: "LONG",
+    workingType: "MARK_PRICE",
+  });
+
+  console.log("TP:", tp);
+
+  // 3) SL
+  const sl = await signedRequest("POST", "/fapi/v1/order", {
+    symbol,
+    side: "SELL",
+    type: "STOP_MARKET",
+    stopPrice: slPrice,
+    closePosition: "true",
+    positionSide: "LONG",
+    workingType: "MARK_PRICE",
+  });
+
+  console.log("SL:", sl);
+}
+
+openLongWithTpSl().catch(console.error);
+Kết luận ngắn gọn
+
+Vấn đề của bạn gần như chắc là:
+
+Bạn đã tạo lệnh vào bằng API, nhưng chưa tạo 2 lệnh condition riêng cho TP và SL.
+Binance vì thế chỉ hiện position, không hiện các lệnh chờ TP/SL.
+
+Cách đúng là:
+
+mở entry
+
+rồi gửi thêm TAKE_PROFIT_MARKET
+
+và STOP_MARKET
+
+Nếu bạn muốn, mình sẽ viết luôn cho bạn một module hoàn chỉnh createFuturesOrderWithTPSL() cho Binance bằng Node.js hoặc Python, có luôn:
+
+Hedge Mode
+
+LONG/SHORT
+
+TP/SL theo %
+
+TP/SL theo giá
+
+tự hủy lệnh còn lại khi một lệnh khớp.

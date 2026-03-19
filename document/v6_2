@@ -1,0 +1,708 @@
+1. Mục tiêu thiết kế của v6 nâng cấp
+
+v6 sau khi nâng cấp không nên hoạt động theo kiểu:
+
+thấy pump mạnh → short ngay
+
+thấy lệnh ngược chiều → hedge bừa
+
+Mà phải chuyển sang tư duy:
+
+short có xác nhận
+
+hedge là công cụ quản trị vị thế, không phải cách “cứu lệnh”
+
+mọi quyết định phải đi qua:
+
+context
+
+setup
+
+confirmation
+
+risk filter
+
+execution
+
+review
+
+2. Phạm vi nâng cấp chính
+
+Cần bổ sung 2 khối lớn:
+
+A. Smart Short Engine
+
+Phát hiện và giao dịch short có xác nhận.
+
+B. Conditional Hedge Engine
+
+Chỉ hedge khi:
+
+vị thế hiện tại đang có profit
+
+hoặc có logic multi-timeframe rõ ràng, ví dụ:
+
+khung lớn vẫn long bias
+
+khung nhỏ xuất hiện short pullback/scalp
+
+3. Các việc cần làm cho Smart Short
+3.1. Bổ sung module chiến lược short
+
+Tạo các file/module mới:
+
+core/strategies/short/
+  short_signal_engine.py
+  short_patterns.py
+  short_scoring.py
+  short_entry_planner.py
+  short_filters.py
+  short_exit_manager.py
+3.2. Chuẩn hóa output của short signal
+
+Mỗi short signal nên trả ra:
+
+side = SHORT
+
+setup_type
+
+entry_price
+
+entry_zone
+
+stop_loss
+
+take_profit_levels
+
+confidence_score
+
+reasons
+
+invalidation_reason
+
+debug_metrics
+
+3.3. Implement 3 setup short cốt lõi
+
+Ưu tiên đủ dùng cho production trước:
+
+Setup 1: Pump Exhaustion Short
+
+phát hiện pump mạnh
+
+volume spike
+
+chạm resistance/supply
+
+nến sau không follow-through
+
+break micro structure xuống
+
+Setup 2: Bull Trap / Fake Breakout Short
+
+phá đỉnh cũ
+
+đóng lại dưới vùng breakout
+
+có nến xác nhận yếu
+
+short khi xác nhận trap
+
+Setup 3: Trend Pullback Short
+
+khung lớn đang downtrend
+
+giá hồi lên EMA/VWAP/supply
+
+tạo lower high
+
+break xuống lại
+
+3.4. Tạo scoring engine cho short
+
+Ví dụ chấm điểm:
+
+pump vượt ATR threshold
+
+chạm kháng cự
+
+volume spike
+
+RSI overbought
+
+divergence
+
+fail continuation
+
+break structure down
+
+HTF downtrend alignment
+
+Rule:
+
+chỉ short khi score đạt ngưỡng tối thiểu
+
+3.5. Tạo bộ filter chống short ngu
+
+Không short nếu:
+
+HTF uptrend quá mạnh
+
+breakout sạch, volume đẹp
+
+chưa có break structure xuống
+
+entry quá xa invalidation
+
+volatility quá lớn
+
+funding/OI quá bất lợi
+
+signal đến ngay sau tin mạnh
+
+3.6. Tạo planner cho entry/SL/TP
+
+Phải có logic riêng cho short:
+
+entry aggressive
+
+entry confirmed
+
+SL trên đỉnh pump/trap/lower high + buffer
+
+TP theo:
+
+RR
+
+support gần nhất
+
+midpoint/range low
+
+trailing theo structure
+
+3.7. Tích hợp short vào cycle chính
+
+Trong main cycle:
+
+1. load market data
+2. detect market context
+3. run long engine
+4. run short engine
+5. score candidates
+6. risk filter
+7. position sizing
+8. execute
+9. review open positions
+3.8. Review lệnh short sau khi vào
+
+Cần bổ sung logic:
+
+partial TP
+
+move SL to BE sau TP1
+
+trailing stop sau TP2
+
+proactive close nếu momentum đảo mạnh
+
+timeout exit nếu lệnh không chạy theo kỳ vọng sau X nến
+
+4. Các việc cần làm cho Hedge Engine
+
+Phần này cực quan trọng: không build hedge như mở đối ứng 50/50 vô điều kiện.
+
+4.1. Định nghĩa rõ hedge trong v6
+
+Hedge trong hệ thống nên được hiểu là:
+
+protective hedge: khóa bớt lợi nhuận đang có
+
+multi-timeframe hedge: giữ bias khung lớn, hedge nhịp ngược khung nhỏ
+
+temporary hedge: dùng ngắn hạn, có kế hoạch gỡ
+
+Không dùng hedge như:
+
+cứu lệnh âm sâu
+
+né cắt lỗ
+
+“ôm cả 2 chiều cho chắc”
+
+4.2. Tạo module hedge riêng
+
+Ví dụ:
+
+core/hedge/
+  hedge_decision_engine.py
+  hedge_sizer.py
+  hedge_executor.py
+  hedge_unwind_engine.py
+  hedge_rules.py
+4.3. Tạo điều kiện kích hoạt hedge
+
+Chỉ cho phép hedge nếu thỏa ít nhất 1 trong 2 nhóm:
+
+Nhóm A: Đã có profit
+
+Ví dụ:
+
+vị thế chính đang lời > ngưỡng tối thiểu
+
+đạt TP1 hoặc RR >= 1
+
+có dấu hiệu pullback ngắn hạn
+
+không muốn đóng vị thế chính hoàn toàn
+
+Nhóm B: Multi-timeframe rõ ràng
+
+Ví dụ:
+
+H1/H4 bullish
+
+5m/15m xuất hiện bearish pullback rõ
+
+hedge short nhỏ để bảo vệ nhịp hồi xuống
+
+sau đó unwind hedge khi pullback kết thúc
+
+4.4. Cấm hedge trong các trường hợp xấu
+
+Không hedge nếu:
+
+vị thế chính đang lỗ
+
+hedge chỉ để trì hoãn cắt lỗ
+
+chưa có plan unwind
+
+funding/fee quá bất lợi
+
+thanh khoản thấp
+
+chênh bias giữa các timeframe không rõ
+
+hedge size quá lớn gần bằng main position
+
+4.5. Thiết kế sizing cho hedge
+
+Hedge không nên full size như vị thế chính.
+
+Nên có rule:
+
+hedge 20%–50% vị thế chính
+
+tùy mức lợi nhuận đã có
+
+tùy mức độ rủi ro pullback
+
+Ví dụ:
+
+main long 1.0
+
+hedge short 0.25 hoặc 0.4
+
+không hedge 1.0 vs 1.0 trừ trường hợp đặc biệt đã định nghĩa rõ
+
+4.6. Thiết kế lifecycle của hedge
+
+Mỗi hedge phải có đủ:
+
+lý do mở hedge
+
+mức giá invalidation
+
+mục tiêu hedge
+
+điều kiện unwind
+
+thời gian sống tối đa
+
+Ví dụ:
+
+mở hedge short vì LTF bearish pullback
+
+unwind khi:
+
+giá chạm hỗ trợ ngắn hạn
+
+LTF reclaim lại EMA
+
+xuất hiện BOS lên lại
+
+hết timeout
+
+4.7. Tạo hedge-unwind logic
+
+Đây là phần sống còn. Không có unwind logic thì hedge chỉ làm rối hệ thống.
+
+Cần code:
+
+khi nào đóng hedge
+
+đóng toàn bộ hay từng phần
+
+khi nào giữ lại main position
+
+khi nào đóng cả main + hedge nếu context xấu đi thật
+
+5. Rule vận hành tổng thể giữa Long / Short / Hedge
+
+Cần định nghĩa rõ thứ tự ưu tiên quyết định:
+
+Trạng thái chưa có vị thế
+
+Hệ thống chỉ chọn:
+
+LONG
+
+SHORT
+
+HOLD
+
+Không được mở hedge ngay từ đầu nếu chưa có main thesis rõ.
+
+Trạng thái đang có vị thế
+
+Khi đang có main position, hệ thống phải quyết định giữa:
+
+HOLD
+
+REDUCE
+
+CLOSE
+
+HEDGE_PARTIAL
+
+Không nên cho engine tự do mở đối ứng vô tội vạ.
+
+Thứ tự ưu tiên khuyến nghị
+
+Khi vị thế hiện tại gặp rủi ro ngắn hạn:
+
+1. Có nên giữ nguyên?
+2. Nếu không, có nên reduce?
+3. Nếu không, có nên close?
+4. Chỉ hedge nếu:
+   - đang có profit
+   - hoặc MTF setup rõ
+
+Tức là hedge nên đứng sau câu hỏi:
+
+“có thật sự cần hedge không?”
+
+“hay đóng / giảm vị thế sẽ tốt hơn?”
+
+6. Config cần thêm
+6.1. File short strategy
+config/short_strategy.v1.json
+
+Chứa:
+
+enable/disable
+
+setup toggles
+
+score thresholds
+
+SL/TP rules
+
+filters
+
+max concurrent shorts
+
+cooldown
+
+6.2. File hedge strategy
+config/hedge_strategy.v1.json
+
+Chứa:
+
+enable/disable
+
+only_if_in_profit
+
+min_profit_to_hedge
+
+allow_multi_timeframe_hedge
+
+max_hedge_ratio
+
+max_hedge_duration_bars
+
+unwind rules
+
+fee/funding filters
+
+7. Logging và observability cần bổ sung
+
+Cần log rõ để debug được hành vi hệ thống.
+
+Short logs
+
+SHORT_SIGNAL_FOUND
+
+SHORT_REJECTED
+
+SHORT_ORDER_PLACED
+
+SHORT_PARTIAL_TP
+
+SHORT_MOVE_SL
+
+SHORT_CLOSED
+
+Hedge logs
+
+HEDGE_CANDIDATE_FOUND
+
+HEDGE_REJECTED_NOT_IN_PROFIT
+
+HEDGE_REJECTED_NO_MTF_ALIGNMENT
+
+HEDGE_PLACED
+
+HEDGE_UNWIND_PARTIAL
+
+HEDGE_UNWIND_FULL
+
+HEDGE_TIMEOUT_EXIT
+
+Ngoài ra nên lưu:
+
+context snapshot
+
+score breakdown
+
+fee/funding snapshot
+
+hedge ratio
+
+unwind reason
+
+8. Journal và analytics cần thêm
+
+Muốn v6 học tốt hơn thì không chỉ trade, mà phải ghi lại đúng bản chất.
+
+Với short
+
+Lưu:
+
+setup_type
+
+score
+
+entry timing
+
+RR
+
+duration
+
+max favorable excursion
+
+max adverse excursion
+
+exit reason
+
+Với hedge
+
+Lưu:
+
+main position type
+
+hedge reason
+
+profit trước hedge
+
+hedge size ratio
+
+unwind timing
+
+hedge có giúp tăng PnL hay không
+
+so sánh với phương án reduce/close
+
+Mục tiêu là trả lời được:
+
+hedge có thực sự tốt hơn reduce không?
+
+setup short nào winrate tốt nhất?
+
+hedge trên timeframe nào hiệu quả nhất?
+
+9. Test cases cần bổ sung
+Short tests
+
+pump exhaustion short hợp lệ
+
+fake breakout short hợp lệ
+
+trend pullback short hợp lệ
+
+reject short khi HTF uptrend mạnh
+
+reject short khi chưa break structure
+
+reject short khi score thấp
+
+Hedge tests
+
+cho hedge khi main position đã có profit
+
+từ chối hedge khi position đang âm
+
+cho hedge khi MTF rõ ràng
+
+từ chối hedge nếu size vượt ngưỡng
+
+unwind hedge đúng khi pullback kết thúc
+
+timeout hedge nếu kéo dài quá lâu
+
+so sánh kết quả hedge vs reduce trong case mẫu
+
+10. Acceptance criteria để coi là xong
+
+Có thể xem là hoàn thành khi:
+
+Smart Short
+
+bot không short ngay chỉ vì pump
+
+short chỉ vào khi có confirmation
+
+có scoring + filter + risk rules
+
+có partial TP, BE, trailing, proactive close
+
+có logs và tests đầy đủ
+
+Conditional Hedge
+
+bot không hedge vô điều kiện
+
+hedge chỉ mở khi:
+
+đã có profit, hoặc
+
+có multi-timeframe alignment rõ
+
+hedge có ratio limit
+
+hedge có unwind plan rõ ràng
+
+có thể chứng minh qua log/journal rằng hedge đang giúp bảo vệ PnL thay vì làm bleed phí
+
+11. Thứ tự triển khai khuyến nghị
+
+Nên làm theo thứ tự này:
+
+Phase 1
+
+Hoàn thiện Smart Short Engine
+
+signal
+
+score
+
+filter
+
+risk
+
+execution
+
+review
+
+Phase 2
+
+Thêm Position Decision Layer
+
+HOLD / REDUCE / CLOSE / HEDGE_PARTIAL
+
+Phase 3
+
+Thêm Conditional Hedge Engine
+
+only if in profit
+
+MTF hedge
+
+unwind logic
+
+Phase 4
+
+Thêm Journal + Analytics
+
+đánh giá hiệu quả short
+
+đánh giá hedge vs reduce/close
+
+12. Tóm tắt rule cuối cùng cho v6
+Rule cho short
+
+không short vì cảm giác giá tăng nhiều rồi
+
+chỉ short khi có:
+
+context phù hợp
+
+setup rõ
+
+confirmation rõ
+
+RR đủ tốt
+
+Rule cho hedge
+
+không hedge để cứu lệnh thua
+
+chỉ hedge khi:
+
+đã có profit
+
+hoặc chiến lược multi-timeframe rõ ràng
+
+hedge phải:
+
+nhỏ hơn main position
+
+có lý do cụ thể
+
+có kế hoạch unwind
+
+13. Prompt ngắn gọn để đưa vào Cursor
+Upgrade Trading Lab Pro v6 with two controlled systems:
+
+1. Smart Short Engine
+- Add confirmed short strategies only
+- Support:
+  - pump exhaustion short
+  - bull trap / fake breakout short
+  - trend pullback short
+- Add:
+  - scoring engine
+  - short filters
+  - entry planner
+  - short risk manager
+  - short execution
+  - short review manager
+- Do not short immediately after a pump without confirmation.
+
+2. Conditional Hedge Engine
+- Hedge is NOT a rescue tool for losing positions.
+- Hedge is allowed only when:
+  - the main position is already in profit, or
+  - there is clear multi-timeframe alignment
+- Add:
+  - hedge decision engine
+  - hedge sizing rules
+  - hedge executor
+  - hedge unwind engine
+- Hedge must be partial, controlled, and time-bounded.
+
+System rules:
+- Prefer HOLD / REDUCE / CLOSE before HEDGE
+- No blind opposite-side hedging
+- Add full logs, journal tracking, and tests
+- Keep architecture modular and consistent with existing v6 design

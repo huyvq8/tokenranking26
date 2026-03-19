@@ -1,0 +1,1323 @@
+Hiện tại Trading Lab Pro v3 của bạn mới là rule-based + automation, chưa phải “trí tuệ thực sự”.
+
+🔥 1. SỰ THÔNG MINH THỰC SỰ ĐẾN TỪ ĐÂU?
+
+Không phải từ:
+
+indicator
+strategy
+hay AI model đơn lẻ
+
+👉 Mà từ:
+
+👉 Vòng lặp học (Learning Loop)
+Trade → Log → Phân tích → Rút kinh nghiệm → Update strategy → Trade tiếp
+
+Nếu thiếu vòng này:
+
+= bot mãi ngu
+🧠 2. Kiến trúc “pro trader system” thực sự
+
+Bạn cần upgrade lên:
+
+🧩 Trading Lab Pro v4 (chuẩn quỹ)
+Core = 5 engine
+1. Strategy Engine (đã có)
+
+rule-based / signal-based
+
+multi-strategy
+
+👉 OK rồi
+
+2. Execution Engine (đã có)
+
+đặt lệnh
+
+TP/SL
+
+👉 OK
+
+3. ❗ Journal Engine (THIẾU – QUAN TRỌNG NHẤT)
+
+Mỗi lệnh phải lưu:
+
+{
+  "entry_reason": "...",
+  "market_context": "trend | range | breakout",
+  "tf": "5m",
+  "confidence": 0.72,
+  "sl": "...",
+  "tp": "...",
+  "result": "win/loss",
+  "pnl": -23,
+  "mistake_tag": ["fomo", "late_entry"]
+}
+
+👉 Đây là data để AI học
+
+4. ❗ Reflection Engine (AI não thật)
+
+Sau mỗi ngày:
+
+AI tự hỏi:
+
+- lệnh nào sai?
+- sai vì entry hay vì market?
+- strategy nào đang fail?
+
+Output:
+
+{
+  "bad_patterns": ["breakout_fake", "low_volume_entry"],
+  "good_patterns": ["pullback_trend"],
+  "suggestion": "disable breakout strategy when volume < avg"
+}
+
+👉 Đây mới là “trí tuệ”
+
+5. ❗ Self-Optimization Engine
+
+Dựa vào reflection:
+
+→ update config
+→ adjust risk
+→ disable strategy
+
+Ví dụ:
+
+{
+  "strategy_breakout": {
+    "enabled": false
+  },
+  "risk_per_trade": 0.8%
+}
+🚨 3. VẤN ĐỀ HIỆN TẠI CỦA BẠN
+
+Nhìn dashboard bạn gửi:
+
+👉 System đang:
+
+- chỉ detect signal
+- chỉ execute
+- không học
+
+=> giống:
+
+1 junior trader auto click
+⚙️ 4. LÀM SAO ĐỂ CURSOR TỰ TÌM LỖI & CẢI TIẾN
+
+Đây mới là phần quan trọng nhất.
+
+🧠 Cách 1: Prompt-driven self improvement
+
+Bạn tạo module:
+
+/ai/reflection_agent.py
+Prompt mẫu:
+You are a professional crypto trader.
+
+Here is today's trading log:
+{trade_logs}
+
+Analyze:
+1. What mistakes were made?
+2. Which strategies performed poorly?
+3. What patterns caused losses?
+4. Suggest improvements to strategy config.
+
+Return JSON config update.
+🔁 Cách 2: Auto loop
+
+Flow:
+
+logs → GPT → config_update.json → apply → next day
+🧪 Cách 3: Backtest auto (rất mạnh)
+
+Cursor chạy:
+
+- test config cũ
+- test config mới
+- chọn config tốt hơn
+🤖 Cách 4: Multi-agent system
+
+Bạn tách AI thành:
+
+1. Trader Agent
+
+→ đề xuất lệnh
+
+2. Risk Agent
+
+→ chặn lệnh ngu
+
+3. Critic Agent
+
+→ chửi hệ thống 😄
+
+4. Optimizer Agent
+
+→ sửa config
+
+🔥 5. KIẾN TRÚC V4 (CURSOR-READY)
+/apps
+  /worker
+  /execution
+  /strategy
+
+  /journal
+    log_trade.py
+
+  /ai
+    reflection_agent.py
+    critic_agent.py
+    optimizer_agent.py
+
+  /backtest
+    engine.py
+
+/config
+  strategy.json
+  risk.json
+
+/data
+  trades.db
+  performance.db
+📊 6. METRIC PHẢI THEO DÕI (PRO LEVEL)
+
+Không phải chỉ PnL
+
+Mà là:
+
+winrate theo strategy
+drawdown
+avg R:R
+profit factor
+max consecutive loss
+🎯 7. CẤP ĐỘ TRƯỞNG THÀNH
+❌ Level 1 (hiện tại)
+bot = tool
+⚠️ Level 2
+bot = rule engine
+🔥 Level 3 (bạn nên đạt)
+bot = learning system
+💀 Level 4 (quỹ lớn)
+bot = adaptive AI + portfolio manager
+🚀 8. NÂNG CẤP NHANH NHẤT (ưu tiên)
+
+Làm ngay 3 thứ:
+
+✅ 1. Log full trade context
+
+👉 cực quan trọng
+
+✅ 2. Daily AI reflection
+
+👉 dùng GPT luôn
+
+✅ 3. Auto config update
+
+👉 system tự evolve
+
+💥 KẾT LUẬN
+
+👉 “Thông minh” không đến từ AI model
+👉 Mà đến từ:
+
+feedback loop + data + reflection
+
+
+
+Trading Lab Pro v4 — Self-Learning Trading System
+
+Mục tiêu của v4 không phải “bot vào lệnh giỏi hơn chút”, mà là:
+
+tự phát hiện lỗi, tự rút kinh nghiệm, tự điều chỉnh config, tự kiểm chứng lại bằng backtest/simulation.
+
+1. Kiến trúc cốt lõi
+
+Bạn nên tách hệ thống thành 8 lớp rõ ràng:
+
+1) Market Data Layer
+
+Nhiệm vụ:
+
+lấy giá, kline, funding, OI nếu có
+
+snapshot orderbook cơ bản
+
+chuẩn hóa dữ liệu
+
+Output:
+
+candles
+
+indicators
+
+market regime features
+
+2) Signal Engine
+
+Nhiệm vụ:
+
+sinh tín hiệu theo từng strategy
+
+mỗi tín hiệu phải có reason, confidence, regime_fit
+
+Ví dụ:
+
+trend pullback
+
+breakout
+
+mean reversion
+
+volatility squeeze
+
+3) Risk Engine
+
+Nhiệm vụ:
+
+quyết định có được phép mở lệnh không
+
+chặn overtrade
+
+chặn lệnh ngược regime
+
+chặn khi daily loss vượt ngưỡng
+
+chặn khi strategy đang suy yếu
+
+Đây phải là “cửa chặn cuối”.
+
+4) Execution Engine
+
+Nhiệm vụ:
+
+place order
+
+attach TP/SL
+
+sync trạng thái với Binance
+
+reconcile sai lệch DB với sàn
+
+5) Journal Engine
+
+Nhiệm vụ:
+
+log toàn bộ context của từng lệnh
+
+không chỉ log entry/exit, mà log cả “vì sao vào”
+
+Đây là nguồn dữ liệu để hệ thống học.
+
+6) Reflection Engine
+
+Nhiệm vụ:
+
+mỗi ngày hoặc mỗi batch lệnh, AI tự đọc journal
+
+phát hiện:
+
+lỗi lặp lại
+
+pattern lỗ
+
+strategy yếu
+
+market regime không phù hợp
+
+7) Optimization Engine
+
+Nhiệm vụ:
+
+chuyển reflection thành thay đổi cụ thể:
+
+giảm risk
+
+tắt strategy
+
+tăng threshold confidence
+
+đổi timeframe filter
+
+sửa stoploss logic
+
+8) Validation Engine
+
+Nhiệm vụ:
+
+backtest config cũ vs config mới
+
+paper-forward test
+
+chỉ apply config mới nếu tốt hơn đủ ngưỡng
+
+2. “Sự thông minh” thật sự nằm ở đâu
+
+Nằm ở vòng lặp này:
+
+Market → Signal → Trade → Journal → Reflection → Config Update → Validation → Trade tiếp
+
+Nếu thiếu 3 khâu:
+
+Journal
+
+Reflection
+
+Validation
+
+thì bot chỉ là máy click lệnh.
+
+3. Cấu trúc thư mục nên nâng cấp
+trading-lab-pro-v4/
+├─ apps/
+│  ├─ dashboard/
+│  ├─ worker/
+│  ├─ execution/
+│  ├─ strategy/
+│  │  ├─ trend_pullback.py
+│  │  ├─ breakout.py
+│  │  ├─ mean_reversion.py
+│  │  └─ regime_router.py
+│  ├─ risk/
+│  │  ├─ engine.py
+│  │  ├─ position_limits.py
+│  │  ├─ daily_loss_guard.py
+│  │  └─ strategy_health_guard.py
+│  ├─ journal/
+│  │  ├─ trade_logger.py
+│  │  ├─ context_builder.py
+│  │  └─ tags.py
+│  ├─ ai/
+│  │  ├─ reflection_agent.py
+│  │  ├─ critic_agent.py
+│  │  ├─ optimizer_agent.py
+│  │  └─ prompts/
+│  │     ├─ daily_reflection.txt
+│  │     ├─ trade_review.txt
+│  │     └─ config_patch.txt
+│  ├─ validate/
+│  │  ├─ backtest_runner.py
+│  │  ├─ compare_configs.py
+│  │  └─ promotion_rules.py
+│  └─ shared/
+│     ├─ indicators.py
+│     ├─ market_regime.py
+│     ├─ db.py
+│     └─ schemas.py
+├─ config/
+│  ├─ strategy.active.json
+│  ├─ risk.active.json
+│  ├─ strategy.candidate.json
+│  └─ promotion_rules.json
+├─ data/
+│  ├─ trades.db
+│  ├─ candles/
+│  ├─ journals/
+│  └─ reports/
+├─ scripts/
+│  ├─ run_worker.py
+│  ├─ run_reflection.py
+│  ├─ run_backtest.py
+│  └─ promote_candidate.py
+└─ docs/
+   ├─ architecture.md
+   ├─ journal_schema.md
+   └─ self_learning_loop.md
+4. Journal schema chuẩn phải có
+
+Mỗi lệnh nên lưu tối thiểu các field sau:
+
+{
+  "trade_id": "uuid",
+  "symbol": "SIRENUSDT",
+  "side": "LONG",
+  "strategy": "trend_pullback",
+  "regime": "high_momentum",
+  "timeframe": "5m",
+  "entry_time": "2026-03-16T22:10:00Z",
+  "entry_price": 0.6231,
+  "sl_price": 0.6100,
+  "tp_price": 0.6450,
+  "confidence": 0.74,
+  "risk_score": 0.31,
+  "reasons": [
+    "price_above_ma25",
+    "pullback_to_ma7",
+    "volume_expansion"
+  ],
+  "market_context": {
+    "atr": 0.012,
+    "distance_to_ma25": 0.8,
+    "distance_to_ma99": 2.1,
+    "volume_ratio": 1.7
+  },
+  "position_size_usd": 250,
+  "exit_time": "2026-03-16T22:34:00Z",
+  "exit_price": 0.6392,
+  "exit_reason": "tp_hit",
+  "pnl_usd": 12.40,
+  "rr_realized": 1.4,
+  "mistake_tags": [],
+  "notes": "clean pullback entry"
+}
+
+Nếu không có reasons, regime, confidence, risk_score, AI gần như không học được.
+
+5. Reflection Engine nên làm gì mỗi ngày
+
+Mỗi ngày chạy 1 job đọc:
+
+lệnh đã đóng
+
+lệnh thua
+
+lệnh bị SL
+
+lệnh theo từng strategy
+
+lệnh theo từng regime
+
+Rồi trả về:
+
+{
+  "summary": {
+    "best_strategy": "trend_pullback",
+    "worst_strategy": "breakout",
+    "worst_regime": "low_volume_chop"
+  },
+  "mistakes_found": [
+    "breakout entries under low volume lose repeatedly",
+    "late entries after 3 consecutive green candles have poor RR",
+    "SL too tight in high volatility periods"
+  ],
+  "suggested_actions": [
+    {
+      "type": "disable_strategy_under_regime",
+      "strategy": "breakout",
+      "regime": "low_volume_chop"
+    },
+    {
+      "type": "increase_min_volume_ratio",
+      "strategy": "breakout",
+      "value": 1.5
+    },
+    {
+      "type": "increase_sl_atr_multiplier",
+      "strategy": "trend_pullback",
+      "value": 1.3
+    }
+  ]
+}
+6. Cursor tự tìm lỗ hổng bằng cách nào
+
+Cursor không “tự thông minh” nếu bạn chỉ bảo nó code.
+
+Bạn phải ép nó làm việc theo workflow:
+
+A. Cho Cursor đọc toàn bộ hệ thống
+
+Yêu cầu nó audit:
+
+file strategy
+
+risk engine
+
+execution
+
+dashboard
+
+sync Binance
+
+DB schema
+
+B. Bắt Cursor trả về 5 nhóm lỗi
+
+Mẫu lệnh cho Cursor:
+
+Audit toàn bộ dự án Trading Lab Pro hiện tại.
+
+Hãy tìm và nhóm lỗi thành 5 loại:
+1. Structural issues
+2. Strategy logic issues
+3. Risk management issues
+4. Execution consistency issues
+5. Observability / learning loop issues
+
+Với mỗi lỗi:
+- mô tả ngắn
+- mức độ nghiêm trọng
+- hậu quả thực tế khi trade thật
+- cách sửa cụ thể
+- file cần sửa
+
+Trả kết quả dưới dạng checklist hành động ưu tiên.
+C. Sau đó bắt Cursor tạo patch theo batch
+
+Không sửa cả hệ thống một lúc.
+
+Thứ tự đúng:
+
+journal + schema
+
+reflection agent
+
+config candidate
+
+backtest validator
+
+dashboard intelligence
+
+7. Những lỗ hổng bot trading thường có mà Cursor phải soi
+
+Đây là checklist bạn nên bắt Cursor tự audit.
+
+Logic
+
+signal trùng nhau nhưng không dedupe
+
+vào lệnh khi nến chưa đóng
+
+dùng cùng rule cho mọi regime
+
+không có confidence normalization
+
+strategy xung đột nhau
+
+Risk
+
+không có max exposure theo symbol
+
+không có cooldown sau SL
+
+không có guard khi volatility spike
+
+không có strategy health score
+
+không có kill-switch theo ngày
+
+Execution
+
+DB ghi open nhưng Binance fail
+
+Binance filled nhưng DB chưa sync
+
+TP/SL attach lỗi
+
+partial fill không xử lý
+
+duplicate orders
+
+Learning
+
+không log context
+
+không log exit reason
+
+không có trade tags
+
+không biết strategy nào đang fail
+
+không có candidate config
+
+Dashboard
+
+chỉ hiển thị PnL
+
+không hiển thị strategy health
+
+không hiển thị regime
+
+không hiển thị “vì sao vào lệnh”
+
+không hiển thị confidence và risk blocking reason
+
+8. Dashboard pro phải thêm gì
+
+Hiện dashboard của bạn mới giống monitoring.
+
+Phải thêm 6 block:
+
+1. Strategy Health
+
+winrate 20 lệnh gần nhất
+
+avg RR
+
+profit factor
+
+drawdown theo strategy
+
+2. Regime Map
+
+current regime: trend / chop / squeeze / panic
+
+strategy phù hợp
+
+3. AI Reflection Summary
+
+lỗi lặp lại hôm nay
+
+hành động đề xuất
+
+4. Candidate Config
+
+config mới đang chờ promote
+
+backtest score so với config cũ
+
+5. Blocked Trades
+
+lệnh nào bị risk engine chặn
+
+chặn vì sao
+
+6. Post-Trade Review
+
+10 lệnh gần nhất
+
+entry quality
+
+exit quality
+
+mistake tags
+
+9. Cơ chế promote config an toàn
+
+Không bao giờ cho AI sửa config active trực tiếp.
+
+Phải theo flow:
+
+AI reflection → strategy.candidate.json
+→ backtest candidate
+→ compare với active
+→ nếu tốt hơn đủ ngưỡng → promote
+
+Rule ví dụ:
+
+profit factor candidate > active ít nhất 8%
+
+max drawdown không tăng quá 5%
+
+số lệnh không giảm quá mạnh
+
+paper-forward 1 ngày không lỗi
+
+10. Prompt tốt nhất để Cursor xây hệ tự học
+
+Bạn có thể dùng nguyên prompt này trong Cursor:
+
+Upgrade the current Trading Lab Pro system into a self-learning trading architecture.
+
+Goals:
+- full trade journaling with entry context
+- AI reflection engine
+- candidate config generation
+- backtest/validation before promotion
+- dashboard intelligence blocks
+
+Requirements:
+1. Do not rewrite the whole project at once.
+2. Work in phases.
+3. First phase: implement journal schema, trade logging, and strategy/risk context capture.
+4. Second phase: implement reflection agent that reads closed trades and outputs candidate config changes.
+5. Third phase: implement backtest validator that compares active config vs candidate config.
+6. Fourth phase: add dashboard panels for strategy health, AI reflection summary, and blocked trades.
+7. Every phase must include:
+   - files created/changed
+   - migration steps
+   - test plan
+   - rollback plan
+
+Return:
+- architecture patch plan
+- file-by-file implementation plan
+- exact code patches
+- manual QA checklist
+11. Ưu tiên build theo thứ tự này
+
+Đây là thứ tự đúng, không nên đảo:
+
+Phase 1
+
+Journal Engine
+
+Phase 2
+
+Reflection Agent
+
+Phase 3
+
+Candidate Config + Promotion Rules
+
+Phase 4
+
+Backtest Validator
+
+Phase 5
+
+Dashboard Intelligence
+
+Phase 6
+
+Advanced Critic Agent + multi-agent
+
+12. Kết luận thực tế
+
+Hệ thống của bạn sẽ “thông minh thật” khi nó làm được 4 việc:
+
+biết vì sao vừa vào lệnh
+
+biết vì sao vừa thua
+
+biết nên sửa gì
+
+biết sửa xong có tốt hơn thật khôngTrading Lab Pro v4 — Self-Learning Trading System
+
+Mục tiêu của v4 không phải “bot vào lệnh giỏi hơn chút”, mà là:
+
+tự phát hiện lỗi, tự rút kinh nghiệm, tự điều chỉnh config, tự kiểm chứng lại bằng backtest/simulation.
+
+1. Kiến trúc cốt lõi
+
+Bạn nên tách hệ thống thành 8 lớp rõ ràng:
+
+1) Market Data Layer
+
+Nhiệm vụ:
+
+lấy giá, kline, funding, OI nếu có
+
+snapshot orderbook cơ bản
+
+chuẩn hóa dữ liệu
+
+Output:
+
+candles
+
+indicators
+
+market regime features
+
+2) Signal Engine
+
+Nhiệm vụ:
+
+sinh tín hiệu theo từng strategy
+
+mỗi tín hiệu phải có reason, confidence, regime_fit
+
+Ví dụ:
+
+trend pullback
+
+breakout
+
+mean reversion
+
+volatility squeeze
+
+3) Risk Engine
+
+Nhiệm vụ:
+
+quyết định có được phép mở lệnh không
+
+chặn overtrade
+
+chặn lệnh ngược regime
+
+chặn khi daily loss vượt ngưỡng
+
+chặn khi strategy đang suy yếu
+
+Đây phải là “cửa chặn cuối”.
+
+4) Execution Engine
+
+Nhiệm vụ:
+
+place order
+
+attach TP/SL
+
+sync trạng thái với Binance
+
+reconcile sai lệch DB với sàn
+
+5) Journal Engine
+
+Nhiệm vụ:
+
+log toàn bộ context của từng lệnh
+
+không chỉ log entry/exit, mà log cả “vì sao vào”
+
+Đây là nguồn dữ liệu để hệ thống học.
+
+6) Reflection Engine
+
+Nhiệm vụ:
+
+mỗi ngày hoặc mỗi batch lệnh, AI tự đọc journal
+
+phát hiện:
+
+lỗi lặp lại
+
+pattern lỗ
+
+strategy yếu
+
+market regime không phù hợp
+
+7) Optimization Engine
+
+Nhiệm vụ:
+
+chuyển reflection thành thay đổi cụ thể:
+
+giảm risk
+
+tắt strategy
+
+tăng threshold confidence
+
+đổi timeframe filter
+
+sửa stoploss logic
+
+8) Validation Engine
+
+Nhiệm vụ:
+
+backtest config cũ vs config mới
+
+paper-forward test
+
+chỉ apply config mới nếu tốt hơn đủ ngưỡng
+
+2. “Sự thông minh” thật sự nằm ở đâu
+
+Nằm ở vòng lặp này:
+
+Market → Signal → Trade → Journal → Reflection → Config Update → Validation → Trade tiếp
+
+Nếu thiếu 3 khâu:
+
+Journal
+
+Reflection
+
+Validation
+
+thì bot chỉ là máy click lệnh.
+
+3. Cấu trúc thư mục nên nâng cấp
+trading-lab-pro-v4/
+├─ apps/
+│  ├─ dashboard/
+│  ├─ worker/
+│  ├─ execution/
+│  ├─ strategy/
+│  │  ├─ trend_pullback.py
+│  │  ├─ breakout.py
+│  │  ├─ mean_reversion.py
+│  │  └─ regime_router.py
+│  ├─ risk/
+│  │  ├─ engine.py
+│  │  ├─ position_limits.py
+│  │  ├─ daily_loss_guard.py
+│  │  └─ strategy_health_guard.py
+│  ├─ journal/
+│  │  ├─ trade_logger.py
+│  │  ├─ context_builder.py
+│  │  └─ tags.py
+│  ├─ ai/
+│  │  ├─ reflection_agent.py
+│  │  ├─ critic_agent.py
+│  │  ├─ optimizer_agent.py
+│  │  └─ prompts/
+│  │     ├─ daily_reflection.txt
+│  │     ├─ trade_review.txt
+│  │     └─ config_patch.txt
+│  ├─ validate/
+│  │  ├─ backtest_runner.py
+│  │  ├─ compare_configs.py
+│  │  └─ promotion_rules.py
+│  └─ shared/
+│     ├─ indicators.py
+│     ├─ market_regime.py
+│     ├─ db.py
+│     └─ schemas.py
+├─ config/
+│  ├─ strategy.active.json
+│  ├─ risk.active.json
+│  ├─ strategy.candidate.json
+│  └─ promotion_rules.json
+├─ data/
+│  ├─ trades.db
+│  ├─ candles/
+│  ├─ journals/
+│  └─ reports/
+├─ scripts/
+│  ├─ run_worker.py
+│  ├─ run_reflection.py
+│  ├─ run_backtest.py
+│  └─ promote_candidate.py
+└─ docs/
+   ├─ architecture.md
+   ├─ journal_schema.md
+   └─ self_learning_loop.md
+4. Journal schema chuẩn phải có
+
+Mỗi lệnh nên lưu tối thiểu các field sau:
+
+{
+  "trade_id": "uuid",
+  "symbol": "SIRENUSDT",
+  "side": "LONG",
+  "strategy": "trend_pullback",
+  "regime": "high_momentum",
+  "timeframe": "5m",
+  "entry_time": "2026-03-16T22:10:00Z",
+  "entry_price": 0.6231,
+  "sl_price": 0.6100,
+  "tp_price": 0.6450,
+  "confidence": 0.74,
+  "risk_score": 0.31,
+  "reasons": [
+    "price_above_ma25",
+    "pullback_to_ma7",
+    "volume_expansion"
+  ],
+  "market_context": {
+    "atr": 0.012,
+    "distance_to_ma25": 0.8,
+    "distance_to_ma99": 2.1,
+    "volume_ratio": 1.7
+  },
+  "position_size_usd": 250,
+  "exit_time": "2026-03-16T22:34:00Z",
+  "exit_price": 0.6392,
+  "exit_reason": "tp_hit",
+  "pnl_usd": 12.40,
+  "rr_realized": 1.4,
+  "mistake_tags": [],
+  "notes": "clean pullback entry"
+}
+
+Nếu không có reasons, regime, confidence, risk_score, AI gần như không học được.
+
+5. Reflection Engine nên làm gì mỗi ngày
+
+Mỗi ngày chạy 1 job đọc:
+
+lệnh đã đóng
+
+lệnh thua
+
+lệnh bị SL
+
+lệnh theo từng strategy
+
+lệnh theo từng regime
+
+Rồi trả về:
+
+{
+  "summary": {
+    "best_strategy": "trend_pullback",
+    "worst_strategy": "breakout",
+    "worst_regime": "low_volume_chop"
+  },
+  "mistakes_found": [
+    "breakout entries under low volume lose repeatedly",
+    "late entries after 3 consecutive green candles have poor RR",
+    "SL too tight in high volatility periods"
+  ],
+  "suggested_actions": [
+    {
+      "type": "disable_strategy_under_regime",
+      "strategy": "breakout",
+      "regime": "low_volume_chop"
+    },
+    {
+      "type": "increase_min_volume_ratio",
+      "strategy": "breakout",
+      "value": 1.5
+    },
+    {
+      "type": "increase_sl_atr_multiplier",
+      "strategy": "trend_pullback",
+      "value": 1.3
+    }
+  ]
+}
+6. Cursor tự tìm lỗ hổng bằng cách nào
+
+Cursor không “tự thông minh” nếu bạn chỉ bảo nó code.
+
+Bạn phải ép nó làm việc theo workflow:
+
+A. Cho Cursor đọc toàn bộ hệ thống
+
+Yêu cầu nó audit:
+
+file strategy
+
+risk engine
+
+execution
+
+dashboard
+
+sync Binance
+
+DB schema
+
+B. Bắt Cursor trả về 5 nhóm lỗi
+
+Mẫu lệnh cho Cursor:
+
+Audit toàn bộ dự án Trading Lab Pro hiện tại.
+
+Hãy tìm và nhóm lỗi thành 5 loại:
+1. Structural issues
+2. Strategy logic issues
+3. Risk management issues
+4. Execution consistency issues
+5. Observability / learning loop issues
+
+Với mỗi lỗi:
+- mô tả ngắn
+- mức độ nghiêm trọng
+- hậu quả thực tế khi trade thật
+- cách sửa cụ thể
+- file cần sửa
+
+Trả kết quả dưới dạng checklist hành động ưu tiên.
+C. Sau đó bắt Cursor tạo patch theo batch
+
+Không sửa cả hệ thống một lúc.
+
+Thứ tự đúng:
+
+journal + schema
+
+reflection agent
+
+config candidate
+
+backtest validator
+
+dashboard intelligence
+
+7. Những lỗ hổng bot trading thường có mà Cursor phải soi
+
+Đây là checklist bạn nên bắt Cursor tự audit.
+
+Logic
+
+signal trùng nhau nhưng không dedupe
+
+vào lệnh khi nến chưa đóng
+
+dùng cùng rule cho mọi regime
+
+không có confidence normalization
+
+strategy xung đột nhau
+
+Risk
+
+không có max exposure theo symbol
+
+không có cooldown sau SL
+
+không có guard khi volatility spike
+
+không có strategy health score
+
+không có kill-switch theo ngày
+
+Execution
+
+DB ghi open nhưng Binance fail
+
+Binance filled nhưng DB chưa sync
+
+TP/SL attach lỗi
+
+partial fill không xử lý
+
+duplicate orders
+
+Learning
+
+không log context
+
+không log exit reason
+
+không có trade tags
+
+không biết strategy nào đang fail
+
+không có candidate config
+
+Dashboard
+
+chỉ hiển thị PnL
+
+không hiển thị strategy health
+
+không hiển thị regime
+
+không hiển thị “vì sao vào lệnh”
+
+không hiển thị confidence và risk blocking reason
+
+8. Dashboard pro phải thêm gì
+
+Hiện dashboard của bạn mới giống monitoring.
+
+Phải thêm 6 block:
+
+1. Strategy Health
+
+winrate 20 lệnh gần nhất
+
+avg RR
+
+profit factor
+
+drawdown theo strategy
+
+2. Regime Map
+
+current regime: trend / chop / squeeze / panic
+
+strategy phù hợp
+
+3. AI Reflection Summary
+
+lỗi lặp lại hôm nay
+
+hành động đề xuất
+
+4. Candidate Config
+
+config mới đang chờ promote
+
+backtest score so với config cũ
+
+5. Blocked Trades
+
+lệnh nào bị risk engine chặn
+
+chặn vì sao
+
+6. Post-Trade Review
+
+10 lệnh gần nhất
+
+entry quality
+
+exit quality
+
+mistake tags
+
+9. Cơ chế promote config an toàn
+
+Không bao giờ cho AI sửa config active trực tiếp.
+
+Phải theo flow:
+
+AI reflection → strategy.candidate.json
+→ backtest candidate
+→ compare với active
+→ nếu tốt hơn đủ ngưỡng → promote
+
+Rule ví dụ:
+
+profit factor candidate > active ít nhất 8%
+
+max drawdown không tăng quá 5%
+
+số lệnh không giảm quá mạnh
+
+paper-forward 1 ngày không lỗi
+
+10. Prompt tốt nhất để Cursor xây hệ tự học
+
+Bạn có thể dùng nguyên prompt này trong Cursor:
+
+Upgrade the current Trading Lab Pro system into a self-learning trading architecture.
+
+Goals:
+- full trade journaling with entry context
+- AI reflection engine
+- candidate config generation
+- backtest/validation before promotion
+- dashboard intelligence blocks
+
+Requirements:
+1. Do not rewrite the whole project at once.
+2. Work in phases.
+3. First phase: implement journal schema, trade logging, and strategy/risk context capture.
+4. Second phase: implement reflection agent that reads closed trades and outputs candidate config changes.
+5. Third phase: implement backtest validator that compares active config vs candidate config.
+6. Fourth phase: add dashboard panels for strategy health, AI reflection summary, and blocked trades.
+7. Every phase must include:
+   - files created/changed
+   - migration steps
+   - test plan
+   - rollback plan
+
+Return:
+- architecture patch plan
+- file-by-file implementation plan
+- exact code patches
+- manual QA checklist
+11. Ưu tiên build theo thứ tự này
+
+Đây là thứ tự đúng, không nên đảo:
+
+Phase 1
+
+Journal Engine
+
+Phase 2
+
+Reflection Agent
+
+Phase 3
+
+Candidate Config + Promotion Rules
+
+Phase 4
+
+Backtest Validator
+
+Phase 5
+
+Dashboard Intelligence
+
+Phase 6
+
+Advanced Critic Agent + multi-agent
+
+12. Kết luận thực tế
+
+Hệ thống của bạn sẽ “thông minh thật” khi nó làm được 4 việc:
+
+biết vì sao vừa vào lệnh
+
+biết vì sao vừa thua
+
+biết nên sửa gì
+
+biết sửa xong có tốt hơn thật không

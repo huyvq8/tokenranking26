@@ -1,0 +1,400 @@
+Mô hình đúng để làm chuyên nghiệp
+
+Tách thành 6 lớp:
+
+1. Market Data Layer
+
+Lấy dữ liệu từ:
+
+CoinMarketCap cho quote cơ bản
+
+nên bổ sung thêm exchange data như Binance/KuCoin/Bybit nếu muốn sát intraday hơn
+
+lưu OHLCV, funding, open interest, volume spike, market cap, dominance
+
+2. Strategy Engine
+
+Chứa nhiều chiến lược độc lập:
+
+trend following
+
+breakout
+
+mean reversion
+
+momentum
+
+liquidity sweep
+
+regime filter
+
+Mỗi chiến lược không được “nói miệng”, mà phải trả ra:
+
+entry
+
+stop loss
+
+take profit
+
+confidence
+
+invalidation
+
+lý do vào lệnh
+
+3. Risk Engine
+
+Đây là lớp sống còn:
+
+vốn giả lập 1000 USD
+
+max risk mỗi lệnh 0.5%–1%
+
+max drawdown ngày
+
+max số lệnh đồng thời
+
+correlation filter
+
+cấm gồng lỗ vô hạn
+
+cấm hedge vô nghĩa như vừa long vừa short cùng cặp quá lâu
+
+4. Execution Simulator
+
+Không đặt lệnh thật trước. Chỉ:
+
+giả lập khớp lệnh
+
+trượt giá
+
+phí
+
+partial fill
+
+trailing stop
+
+scale in / scale out
+
+5. Memory + Journal Layer
+
+Đây là chỗ “học hỏi liên tục”:
+
+lưu mọi quyết định
+
+lưu ảnh chart lúc vào lệnh
+
+lưu trạng thái thị trường
+
+lưu cảm xúc/nhận định
+
+lưu outcome
+
+lưu post-mortem
+
+6. Reflection / Improvement Layer
+
+Đây là nơi “open claw” hoặc agent orchestration phát huy tác dụng:
+
+đọc journal cuối ngày
+
+tìm lỗi lặp lại
+
+thống kê chiến lược nào đang hiệu quả
+
+đề xuất thay đổi threshold
+
+sinh kế hoạch ngày mai
+
+không tự sửa chiến lược lõi nếu chưa qua review
+
+Open claw nên đứng ở đâu
+
+Nó nên là agent supervisor, không phải “oracle quyết định mua bán”.
+
+Vai trò phù hợp:
+
+điều phối workflow
+
+gọi data tools
+
+chụp snapshot chart
+
+tạo trade note
+
+so sánh kết quả với kỳ vọng
+
+tổng kết cuối ngày
+
+đề xuất cải tiến
+
+sinh task cho ngày hôm sau
+
+Không nên giao cho nó:
+
+tự ý tăng leverage
+
+tự bỏ stop loss
+
+tự martingale
+
+tự thay chiến lược đang chạy chỉ vì vài lệnh thua
+
+Vòng lặp học hỏi chuyên nghiệp
+
+Đây là loop chuẩn:
+
+Thu thập dữ liệu
+→ Phát hiện tín hiệu
+→ Chấm điểm chiến lược
+→ Giả lập lệnh
+→ Theo dõi PnL/risk
+→ Đóng lệnh theo rule
+→ Ghi journal
+→ Cuối ngày phản tư
+→ Cập nhật giả thuyết
+→ Test lại
+
+Cốt lõi là:
+không học từ 1 lệnh, mà học từ tập dữ liệu đủ lớn.
+
+Ví dụ:
+
+1 lệnh thua không nói lên gì
+
+50 lệnh mới bắt đầu có ý nghĩa
+
+200 lệnh mới đủ để kết luận một setup có edge hay không
+
+Cách để hệ thống “học” nhưng không tự hủy
+
+Phải tách 3 mức:
+
+Mức 1: Observation
+
+Chỉ ghi nhận:
+
+setup nào lời
+
+setup nào lỗ
+
+thời điểm nào thị trường nhiễu
+
+khung giờ nào hiệu quả
+
+Mức 2: Recommendation
+
+Agent đề xuất:
+
+giảm risk với setup breakout
+
+bỏ giao dịch khi volume thấp
+
+tăng trọng số cho trend-following
+
+Mức 3: Controlled update
+
+Chỉ cập nhật chiến lược khi:
+
+đủ số mẫu
+
+có backtest
+
+có forward test
+
+được bạn duyệt
+
+Đây là điểm khác nhau giữa:
+
+hệ thống chuyên nghiệp
+và
+
+bot “tự học” rồi tự phá tài khoản
+
+Thiết kế memory để rút kinh nghiệm thật
+
+Mỗi trade nên có schema như này:
+
+{
+  "trade_id": "2026-03-16-BTC-001",
+  "symbol": "SIRENUSDT",
+  "strategy": "liquidity_sweep_reversal",
+  "regime": "high_volatility",
+  "timeframe": "15m",
+  "entry_reason": [
+    "sweep previous high",
+    "volume climax",
+    "rejection candle"
+  ],
+  "entry_price": 0.6668,
+  "stop_loss": 0.6785,
+  "take_profit": [0.644, 0.632, 0.620],
+  "risk_pct": 1.0,
+  "result_r": 2.4,
+  "max_favorable_excursion": 3.1,
+  "max_adverse_excursion": 0.6,
+  "mistakes": [],
+  "lessons": [
+    "short after rejection at local top worked well"
+  ]
+}
+
+Sau đó agent cuối ngày đọc toàn bộ trades và trả ra:
+
+chiến lược tốt nhất hôm nay
+
+lỗi lặp lại nhiều nhất
+
+setup cần tránh ngày mai
+
+ngưỡng giá cần chú ý
+
+Hệ thống đánh giá chất lượng chuyên nghiệp
+
+Đừng chỉ nhìn lời/lỗ. Phải có:
+
+Win rate
+
+Profit factor
+
+Expectancy
+
+Max drawdown
+
+Avg R multiple
+
+Sharpe giả lập
+
+Setup accuracy theo regime
+
+Error rate do vi phạm kỷ luật
+
+Ví dụ có những chiến lược:
+
+win rate thấp nhưng profit factor cao
+
+hoặc win rate cao nhưng RR kém
+
+Nếu không có lớp này, agent sẽ học sai.
+
+Kiến trúc project nên nâng cấp
+
+Cho project Cursor-ready của bạn, bản chuyên nghiệp nên thêm:
+
+trading_lab/
+├── apps/
+│   ├── api/
+│   ├── worker/
+│   └── dashboard/
+├── core/
+│   ├── market_data/
+│   ├── strategies/
+│   ├── risk/
+│   ├── execution/
+│   ├── portfolio/
+│   ├── journaling/
+│   ├── reflection/
+│   └── orchestration/
+├── prompts/
+│   ├── daily_review.md
+│   ├── trade_postmortem.md
+│   └── next_day_plan.md
+├── storage/
+│   ├── postgres/
+│   ├── redis/
+│   └── artifacts/
+├── notebooks/
+│   ├── backtest_analysis.ipynb
+│   └── strategy_comparison.ipynb
+└── docs/
+    ├── system_architecture.md
+    ├── risk_policy.md
+    └── operator_manual.md
+Vai trò của AI trong hệ này
+
+AI nên làm tốt 5 việc:
+
+giải thích vì sao lệnh được mở
+
+tóm tắt trạng thái thị trường
+
+phát hiện lỗi kỷ luật
+
+viết post-mortem cuối ngày
+
+đề xuất checklist ngày mai
+
+AI không nên là thứ duy nhất quyết định:
+
+all-in hay không
+
+tăng đòn bẩy
+
+đảo chiều liên tục
+
+phá risk rule
+
+Lộ trình triển khai đúng
+Giai đoạn 1
+
+Paper trading 1000 USD:
+
+chạy 30 ngày
+
+không lệnh thật
+
+chỉ journal + báo cáo + reflection
+
+Giai đoạn 2
+
+Forward test:
+
+giữ nguyên chiến lược
+
+thêm adaptive recommendation
+
+chưa auto-update chiến lược
+
+Giai đoạn 3
+
+Semi-auto:
+
+agent đề xuất lệnh
+
+bạn duyệt
+
+hệ thống ghi kết quả
+
+Giai đoạn 4
+
+Full automation có kiểm soát:
+
+chỉ khi đủ dữ liệu
+
+có kill switch
+
+có hard risk limit
+
+có watchdog
+
+Kết luận
+
+Có thể kết hợp, và đó là hướng rất đúng nếu bạn muốn một hệ thống:
+
+chuyên nghiệp
+
+có trí nhớ
+
+biết tổng kết
+
+biết rút kinh nghiệm
+
+biết chuẩn bị kế hoạch cho phiên sau
+
+Nhưng kiến trúc đúng là:
+
+open claw / agent layer = bộ não điều phối và phản tư
+strategy engine + risk engine = lõi ra quyết định
+journal + analytics = nơi học hỏi thật
+
+Chứ không phải để một agent duy nhất “tự đoán giá và tự trade”.

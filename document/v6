@@ -1,0 +1,555 @@
+v6 bổ sung thứ còn thiếu để hướng tới profit bền hơn:
+
+Dynamic position sizing
+
+Strategy weighting
+
+Volatility guard
+
+Meta allocation engine
+
+Adaptive risk actions
+
+Portfolio-quality metrics
+
+1. Kiến trúc v6
+trading-lab-pro-v6/
+├─ core/
+│  ├─ profit/
+│  │  ├─ position_sizer.py
+│  │  ├─ strategy_weight_engine.py
+│  │  ├─ volatility_guard.py
+│  │  ├─ regime_score.py
+│  │  ├─ allocation_engine.py
+│  │  ├─ expectancy_engine.py
+│  │  └─ profit_layer.py
+│  ├─ risk/
+│  │  └─ engine.py
+│  ├─ ai/
+│  │  └─ optimizer_agent.py
+│  ├─ validate/
+│  │  ├─ compare_configs.py
+│  │  └─ promotion_rules.py
+│  └─ shared/
+│     ├─ indicators.py
+│     ├─ stats.py
+│     └─ schemas.py
+├─ config/
+│  ├─ profit.active.json
+│  ├─ profit.candidate.json
+│  ├─ strategy.active.json
+│  └─ risk.active.json
+└─ data/
+   ├─ journals/
+   ├─ metrics/
+   └─ reports/
+2. Tư duy cốt lõi của v6
+
+vv5 chủ yếu trả lời:
+
+có nên vào lệnh không
+
+v6 phải trả lời thêm:
+
+vào bao nhiêu
+
+strategy này đáng bao nhiêu vốn
+
+volatility hiện tại có nên giảm size không
+
+khi nào nên trade ít hơn dù vẫn có tín hiệu
+
+Công thức chính của v6:
+
+Final Position Size
+= Base Risk
+× Confidence Multiplier
+× Strategy Weight
+× Regime Score
+× Volatility Multiplier
+× Portfolio Heat Multiplier
+3. Dynamic Position Sizing
+File
+
+core/profit/position_sizer.py
+
+Logic
+final_risk_usd = (
+    base_risk_usd
+    * confidence_mult
+    * strategy_weight
+    * regime_score
+    * volatility_mult
+    * portfolio_heat_mult
+)
+Ví dụ rule
+
+base risk = 0.75% equity
+
+confidence 0.55 → x0.8
+
+confidence 0.70 → x1.0
+
+confidence 0.85 → x1.2
+
+strategy đang outperform → x1.25
+
+volatility spike → x0.5
+
+đang gần daily loss → x0.6
+
+Output
+{
+  "base_risk_usd": 7.5,
+  "confidence_mult": 1.0,
+  "strategy_weight": 1.2,
+  "regime_score": 0.9,
+  "volatility_mult": 0.5,
+  "portfolio_heat_mult": 0.8,
+  "final_risk_usd": 3.24
+}
+4. Strategy Weight Engine
+File
+
+core/profit/strategy_weight_engine.py
+
+Mục tiêu
+
+Không dùng vốn đều cho mọi strategy.
+
+Input
+
+winrate 20 lệnh gần nhất
+
+profit factor
+
+avg R
+
+max drawdown
+
+regime fit
+
+Output
+{
+  "trend_pullback": 1.25,
+  "breakout": 0.7,
+  "mean_reversion": 0.5
+}
+Rule đơn giản
+
+PF > 1.4 và drawdown thấp → tăng weight
+
+PF < 1.0 → giảm weight
+
+thua 5 lệnh liên tiếp → giảm mạnh hoặc tắt tạm
+
+Gợi ý công thức
+weight = clamp(
+    0.5 + 0.4 * normalized_profit_factor + 0.2 * normalized_winrate - 0.2 * normalized_drawdown,
+    0.25,
+    1.5,
+)
+5. Volatility Guard
+File
+
+core/profit/volatility_guard.py
+
+Đây là phần vv5 còn yếu.
+
+Input
+
+ATR ratio
+
+candle body / ATR
+
+volume spike ratio
+
+price distance from MA25/MA99
+
+5m realized volatility
+
+Kết quả
+
+allow_trade
+
+reduce_size_pct
+
+block_reason
+
+Rule ví dụ
+if atr_pct > 0.06:
+    return {"allow_trade": False, "reason": "atr_too_high"}
+
+if volume_ratio > 3.0 and candle_body_pct > 0.04:
+    return {"allow_trade": True, "reduce_size_pct": 0.5, "reason": "volatility_spike_reduce"}
+
+if distance_to_ma25_pct > 0.05:
+    return {"allow_trade": False, "reason": "too_extended_from_ma25"}
+Action cần có trong risk log
+
+blocked_by_volatility_guard
+
+reduced_size_due_to_volatility
+
+6. Regime Score
+File
+
+core/profit/regime_score.py
+
+Không chỉ regime on/off, mà chấm điểm mức phù hợp.
+
+Ví dụ
+{
+  "regime": "trend_high_momentum",
+  "score": 1.15
+}
+
+Hoặc
+
+{
+  "regime": "low_volume_chop",
+  "score": 0.45
+}
+Mapping gợi ý
+
+trend_high_momentum → 1.1–1.2
+
+clean_pullback → 1.0
+
+range_chop → 0.5–0.7
+
+panic_dump → 0.3
+
+unknown → 0.6
+
+7. Allocation Engine
+File
+
+core/profit/allocation_engine.py
+
+Mục tiêu
+
+Quản lý tổng nhiệt danh mục.
+
+Theo dõi
+
+số lệnh đang mở
+
+tổng risk chưa chốt
+
+tương quan giữa các symbol
+
+concentration by strategy
+
+Rule ví dụ
+
+max portfolio heat = 3R
+
+nếu đã có 2 lệnh cùng regime → giảm size lệnh mới
+
+nếu cùng 1 symbol → không mở thêm
+
+nếu cùng strategy đang thua liên tục → giảm size 50%
+
+Output
+{
+  "portfolio_heat_mult": 0.65,
+  "reason": "high_open_risk_and_same_regime"
+}
+8. Expectancy Engine
+File
+
+core/profit/expectancy_engine.py
+
+Đây là phần chuyển hệ thống từ “có strategy” sang “biết strategy nào tạo tiền”.
+
+Tính
+Expectancy = WinRate × AvgWin - LossRate × AvgLoss
+
+Theo:
+
+strategy
+
+side
+
+regime
+
+symbol
+
+Output ví dụ
+{
+  "trend_pullback|LONG|trend_high_momentum": {
+    "expectancy_r": 0.34,
+    "sample": 42,
+    "quality": "good"
+  },
+  "breakout|LONG|low_volume_chop": {
+    "expectancy_r": -0.18,
+    "sample": 31,
+    "quality": "bad"
+  }
+}
+
+Cái này sẽ feed vào:
+
+strategy weight
+
+optimizer
+
+blocked trades
+
+9. Profit Layer Orchestrator
+File
+
+core/profit/profit_layer.py
+
+Đây là chỗ worker gọi trước khi mở lệnh.
+
+Flow
+signal
+→ risk engine pass
+→ volatility guard
+→ regime score
+→ strategy weight
+→ allocation engine
+→ position sizer
+→ final order size
+Pseudocode
+def evaluate_profit_layer(signal, portfolio_state, metrics, config):
+    vol = volatility_guard(signal, metrics, config)
+    if not vol["allow_trade"]:
+        return {"allow": False, "reason": vol["reason"]}
+
+    regime = get_regime_score(signal, metrics, config)
+    strat_weight = get_strategy_weight(signal.strategy, metrics, config)
+    allocation = get_portfolio_heat(portfolio_state, signal, config)
+
+    sizing = compute_position_size(
+        equity=portfolio_state.equity,
+        base_risk_pct=config["base_risk_pct"],
+        confidence=signal.confidence,
+        strategy_weight=strat_weight,
+        regime_score=regime["score"],
+        volatility_mult=vol.get("multiplier", 1.0),
+        portfolio_heat_mult=allocation["multiplier"],
+    )
+
+    return {
+        "allow": True,
+        "position_size_usd": sizing["position_size_usd"],
+        "risk_usd": sizing["final_risk_usd"],
+        "explain": {
+            "volatility": vol,
+            "regime": regime,
+            "strategy_weight": strat_weight,
+            "allocation": allocation,
+            "sizing": sizing,
+        },
+    }
+10. Config mới cho v6
+config/profit.active.json
+{
+  "base_risk_pct": 0.0075,
+  "max_portfolio_heat_r": 3.0,
+  "confidence_multipliers": [
+    { "min": 0.0, "max": 0.60, "mult": 0.75 },
+    { "min": 0.60, "max": 0.75, "mult": 1.00 },
+    { "min": 0.75, "max": 1.01, "mult": 1.20 }
+  ],
+  "regime_scores": {
+    "trend_high_momentum": 1.15,
+    "clean_pullback": 1.00,
+    "range_chop": 0.65,
+    "risk_off": 0.30,
+    "panic_dump": 0.25
+  },
+  "volatility_guard": {
+    "atr_pct_block": 0.06,
+    "atr_pct_reduce": 0.04,
+    "volume_spike_reduce_ratio": 2.5,
+    "distance_to_ma25_block_pct": 0.05,
+    "distance_to_ma25_reduce_pct": 0.03
+  },
+  "strategy_weight": {
+    "min": 0.25,
+    "max": 1.50,
+    "lookback_trades": 30,
+    "min_sample": 12
+  },
+  "allocation": {
+    "same_regime_reduce_mult": 0.75,
+    "same_strategy_reduce_mult": 0.80,
+    "high_heat_reduce_mult": 0.60
+  }
+}
+11. Optimizer v6 cần thêm action types
+
+vv5 còn thiếu chỗ này. v6 phải thêm các type sau trong optimizer_agent:
+
+[
+  { "type": "increase_min_confidence", "strategy": "breakout", "value": 0.68 },
+  { "type": "reduce_risk_per_trade", "strategy": "breakout", "value": 0.006 },
+  { "type": "increase_sl_atr_multiplier", "strategy": "trend_pullback", "value": 1.4 },
+  { "type": "decrease_tp_rr", "strategy": "mean_reversion", "value": 1.2 },
+  { "type": "reduce_weight_under_regime", "strategy": "breakout", "regime": "range_chop", "value": 0.5 }
+]
+Tức là optimizer không chỉ biết:
+
+disable strategy
+
+mà còn biết:
+
+trade ít hơn
+
+trade nhỏ hơn
+
+đòi confidence cao hơn
+
+đổi logic SL/TP
+
+12. Dashboard cần thêm block gì
+
+Thêm 5 panel:
+
+A. Profit Layer Decision
+
+Hiển thị cho từng tín hiệu:
+
+confidence mult
+
+strategy weight
+
+regime score
+
+volatility mult
+
+final size
+
+B. Strategy Allocation Table
+
+| Strategy | Weight | Expectancy | PF | DD | Sample |
+
+C. Volatility Guard
+
+blocked count
+
+reduced-size count
+
+top symbols by ATR spike
+
+D. Portfolio Heat
+
+current heat
+
+heat by regime
+
+heat by strategy
+
+E. Expectancy Map
+
+strategy × regime
+
+xanh: tốt
+
+đỏ: âm
+
+13. Promotion rules cho profit layer
+
+Không promote nếu chỉ backtest đẹp mà risk xấu.
+
+Rule gợi ý
+
+expectancy tăng ít nhất 0.05R
+
+PF tăng ít nhất 5%
+
+max drawdown không tăng quá 7%
+
+reduced-size logic không làm số lệnh tụt quá mạnh
+
+sample đủ tối thiểu 30 trades
+
+14. Phase triển khai đúng
+Phase 1
+
+Volatility guard + logs
+Mục tiêu: chặn trade trong panic/spike
+
+Phase 2
+
+Dynamic sizing
+Mục tiêu: bỏ fixed-size
+
+Phase 3
+
+Strategy weight + expectancy engine
+Mục tiêu: dồn vốn vào cái đang có lợi thế
+
+Phase 4
+
+Optimizer action types mới
+Mục tiêu: AI sửa hệ thống mềm hơn, thông minh hơn
+
+Phase 5
+
+Dashboard profit panels
+Mục tiêu: nhìn được hệ thống kiếm tiền bằng cách nào
+
+15. Prompt cho Cursor
+
+Dán nguyên prompt này vào Cursor:
+
+Upgrade the current Trading Lab vv5 into vv6 Profit Layer.
+
+Main goals:
+1. Add dynamic position sizing using confidence, strategy weight, regime score, volatility multiplier, and portfolio heat multiplier.
+2. Add volatility guard with block/reduce-size behavior.
+3. Add strategy weight engine based on rolling performance metrics.
+4. Add expectancy engine by strategy/regime/side/symbol.
+5. Add allocation engine to control portfolio heat and concentration.
+6. Extend optimizer actions with:
+   - increase_min_confidence
+   - reduce_risk_per_trade
+   - increase_sl_atr_multiplier
+   - decrease_tp_rr
+   - reduce_weight_under_regime
+7. Add dashboard panels for profit layer decisions, strategy allocation, volatility guard, portfolio heat, and expectancy map.
+
+Constraints:
+- Do not rewrite the whole system.
+- Work in phases.
+- Keep active/candidate config separation.
+- Add full logs and explanations for every block/reduce-size sizing decision.
+- Maintain compatibility with current Binance reconciliation flow.
+
+For each phase return:
+- files changed
+- code patches
+- migration steps
+- tests
+- rollback plan
+16. Đánh giá thật
+
+Nếu vv5 là:
+
+8.5/10 engineering
+
+6/10 profit
+
+thì v6 nếu làm đúng có thể nâng lên:
+
+8.8/10 engineering
+
+7.5–8/10 profit readiness
+
+Nó vẫn chưa đảm bảo thắng, nhưng lúc đó hệ thống đã bắt đầu:
+
+trade nhỏ khi xấu
+
+trade to hơn khi đẹp
+
+tránh bị giết bởi volatility
+
+dồn vốn cho edge thật
+
+Đó mới là “profit layer”.

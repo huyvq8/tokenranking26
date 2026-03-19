@@ -1,0 +1,1023 @@
+Smart Scale-In on Binance Futures – Spec v1
+1. Mục tiêu
+
+Thiết kế cơ chế cho phép hệ thống:
+
+đánh thêm vào vị thế đang có khi tín hiệu mới đủ mạnh
+
+không bị giới hạn cứng bởi max_positions_per_symbol = 1
+
+vẫn tương thích với thực tế của Binance Futures:
+
+1 symbol thường chỉ nên được quản lý như 1 position logic mỗi side
+
+add-position thực chất là gửi thêm order cùng chiều để tăng size
+
+kiểm soát rủi ro bằng:
+
+tổng exposure trên symbol
+
+tổng risk trên symbol
+
+số lần scale-in tối đa
+
+khoảng cách giá
+
+chất lượng tín hiệu
+
+trạng thái position hiện tại
+
+2. Vấn đề hiện tại
+2.1. Hiện trạng
+
+Hệ thống hiện tại đang dùng logic:
+
+max_positions_per_symbol
+
+nếu symbol đã có 1 lệnh mở thì bỏ qua tín hiệu mới
+
+Điều này dẫn đến:
+
+position hiện tại rất nhỏ nhưng vẫn không được add
+
+tín hiệu đẹp xuất hiện nhưng bị skip
+
+chiến lược không tận dụng được khả năng pyramiding / scale-in
+
+thiếu phân biệt giữa:
+
+slot limit
+
+exposure limit
+
+risk limit
+
+2.2. Mục tiêu nâng cấp
+
+Thay vì quản lý theo:
+
+số position record trên symbol
+
+Cần quản lý theo:
+
+symbol exposure
+
+symbol risk
+
+scale-in capacity
+
+signal quality
+
+3. Nguyên tắc thiết kế
+3.1. Một symbol, một logical position mỗi side
+
+Trên Binance Futures:
+
+không cố tạo nhiều “position riêng biệt” cho cùng một symbol + same side
+
+nếu đang LONG BTCUSDT thì scale-in sẽ:
+
+gửi thêm BUY order
+
+làm tăng size position LONG hiện tại
+
+cập nhật average entry mới
+
+3.2. Scale-in là hành động tăng vị thế, không phải mở vị thế độc lập
+
+Khi đã có position cùng chiều trên symbol:
+
+tín hiệu mới không tạo new standalone position
+
+tín hiệu mới được xử lý qua Scale-In Engine
+
+nếu đạt điều kiện thì sinh:
+
+ADD_TO_POSITION
+
+nếu không đạt thì:
+
+HOLD_EXISTING
+
+hoặc REJECT_SCALE_IN
+
+3.3. Risk-first, signal-second
+
+Thứ tự ưu tiên:
+
+kiểm tra rủi ro / exposure
+
+kiểm tra trạng thái position
+
+kiểm tra tín hiệu
+
+kiểm tra điều kiện add
+
+tính size add
+
+sinh order
+
+4. Kiến trúc đề xuất
+4.1. Module mới
+
+Thêm module:
+
+core/position/scale_in_engine.py
+
+Các thành phần liên quan:
+
+core/risk/risk_engine.py
+
+core/execution/binance_futures_executor.py
+
+core/portfolio/position_manager.py
+
+core/signals/signal_score.py
+
+core/journal/trade_journal.py
+
+4.2. Luồng tổng quát
+Signal detected
+  -> Check open position on symbol
+      -> No open position: normal entry flow
+      -> Existing same-side position:
+            call SmartScaleInEngine.evaluate(...)
+                -> risk check
+                -> exposure check
+                -> distance check
+                -> regime / strategy check
+                -> score threshold
+                -> max scale-in count
+                -> calculate add size
+                -> return decision
+                      ADD_TO_POSITION
+                      HOLD_EXISTING
+                      REJECT_SCALE_IN
+5. Khái niệm dữ liệu
+5.1. Position
+Position:
+    id
+    symbol
+    side                # LONG / SHORT
+    qty
+    entry_price
+    mark_price
+    unrealized_pnl
+    realized_pnl
+    leverage
+    strategy_tag
+    opened_at
+    updated_at
+    scale_in_count
+    initial_entry_price
+    highest_favorable_price
+    lowest_favorable_price
+    thesis_id
+    metadata
+5.2. ScaleInDecision
+ScaleInDecision:
+    action              # ADD_TO_POSITION / HOLD_EXISTING / REJECT_SCALE_IN
+    reason
+    add_qty
+    add_notional
+    expected_avg_entry
+    new_total_qty
+    new_total_notional
+    risk_snapshot
+    metadata
+5.3. Signal
+Signal:
+    symbol
+    side
+    strategy
+    entry_price
+    stop_loss
+    take_profit
+    confidence_score
+    quality_score
+    timeframe
+    regime
+    created_at
+    metadata
+6. Config đề xuất
+6.1. Cấu hình tổng
+{
+  "scale_in": {
+    "enabled": true,
+    "allow_same_symbol_scale_in": true,
+    "allow_only_same_side": true,
+    "max_scale_in_times": 2,
+    "max_total_entries_per_position": 3,
+    "min_signal_score_to_scale_in": 0.72,
+    "min_confidence_to_scale_in": 0.70,
+    "require_signal_freshness_seconds": 180,
+    "cooldown_between_scale_ins_seconds": 900,
+    "allow_scale_in_when_pnl_negative": false,
+    "allow_scale_in_when_pnl_positive": true,
+    "min_position_age_seconds": 120,
+    "max_position_age_hours": 48
+  }
+}
+6.2. Exposure / risk controls
+{
+  "scale_in_risk": {
+    "max_symbol_exposure_pct_of_equity": 0.15,
+    "max_symbol_margin_pct_of_equity": 0.08,
+    "max_symbol_risk_pct_of_equity": 0.01,
+    "max_portfolio_risk_pct_of_equity": 0.04,
+    "max_add_notional_pct_of_existing": 1.0,
+    "min_add_notional_usd": 25,
+    "max_add_notional_usd": 300,
+    "max_total_position_notional_usd": 1000
+  }
+}
+6.3. Điều kiện giá
+{
+  "scale_in_price_rules": {
+    "entry_zone_pct": 0.004,
+    "min_add_distance_pct": 0.003,
+    "max_chase_distance_from_signal_entry_pct": 0.005,
+    "require_better_or_equal_price": false,
+    "allow_breakout_add": true,
+    "breakout_add_buffer_pct": 0.002
+  }
+}
+6.4. Điều kiện theo trạng thái position
+{
+  "scale_in_position_rules": {
+    "reject_if_reduce_only_pending": true,
+    "reject_if_close_signal_active": true,
+    "reject_if_stoploss_too_close": true,
+    "min_remaining_distance_to_sl_pct": 0.004,
+    "reject_if_liquidation_distance_pct_below": 0.03,
+    "reject_if_position_in_recovery_mode": true
+  }
+}
+6.5. Điều kiện theo strategy / regime
+{
+  "scale_in_strategy_rules": {
+    "add_only_different_strategy": false,
+    "allow_same_strategy_if_score_improves_by": 0.08,
+    "allowed_regimes": ["trend", "breakout", "momentum"],
+    "blocked_regimes": ["chop", "high_noise"],
+    "require_htf_alignment": true,
+    "require_same_direction_bias": true
+  }
+}
+6.6. Sizing mode
+{
+  "scale_in_sizing": {
+    "mode": "risk_based",
+    "fixed_add_usd": 50,
+    "ladder_multipliers": [1.0, 0.75, 0.5],
+    "score_weighted": true,
+    "pnl_weighted": false,
+    "volatility_adjusted": true
+  }
+}
+7. Điều kiện bắt buộc để được scale-in
+
+Hệ thống chỉ được add vào vị thế khi tất cả các điều kiện sau đều đạt.
+
+7.1. Có position cùng chiều đang mở
+
+Nếu không có position -> đi flow mở lệnh mới
+
+Nếu có position ngược chiều:
+
+mặc định không hedge
+
+ưu tiên reject hoặc close/reverse theo policy khác
+
+7.2. Scale-in feature đang bật
+
+scale_in.enabled = true
+
+allow_same_symbol_scale_in = true
+
+7.3. Chưa vượt số lần scale-in tối đa
+
+Ví dụ:
+
+mở ban đầu = 1 lần
+
+max_scale_in_times = 2
+
+tổng số entry hợp lệ = 3
+
+Nếu đã đạt ngưỡng thì reject.
+
+7.4. Position còn trong khung tuổi cho phép
+
+Không add nếu:
+
+position quá mới, chưa ổn định
+
+position quá cũ, thesis cũ đã yếu
+
+Ví dụ:
+
+min_position_age_seconds = 120
+
+max_position_age_hours = 48
+
+7.5. Không đang trong trạng thái thoát lệnh
+
+Không scale-in nếu:
+
+đã có tín hiệu close
+
+đang có pending reduce-only
+
+đang chuẩn bị proactive exit
+
+SL bị kéo quá sát
+
+7.6. Signal mới đủ mạnh
+
+Cần đạt đồng thời:
+
+signal.quality_score >= min_signal_score_to_scale_in
+
+signal.confidence_score >= min_confidence_to_scale_in
+
+7.7. Signal còn mới
+
+Không add theo tín hiệu cũ:
+
+now - signal.created_at <= require_signal_freshness_seconds
+
+7.8. Regime phù hợp
+
+Không add nếu thị trường đang:
+
+chop
+
+fake breakout
+
+volume yếu
+
+HTF ngược chiều
+
+7.9. Không vượt risk / exposure limit
+
+Ví dụ reject nếu sau khi add:
+
+tổng exposure symbol > 15% equity
+
+tổng margin symbol > 8% equity
+
+risk symbol > 1% equity
+
+risk toàn danh mục > 4% equity
+
+7.10. Không quá sát entry cũ
+
+Không add nếu:
+
+abs(current_price - position.entry_price) / position.entry_price < min_add_distance_pct
+
+Mục tiêu là tránh add vô nghĩa.
+
+8. Rule giá cho scale-in
+8.1. Hai mode chính
+Mode A: Pullback Add
+
+Dùng khi đang có trend rõ và giá hồi đẹp.
+
+Điều kiện:
+
+position đang có lời nhẹ hoặc near breakeven
+
+giá hồi về vùng đẹp
+
+vẫn giữ cấu trúc xu hướng
+
+Ví dụ LONG:
+
+có signal LONG mới
+
+current price nằm gần vùng entry hợp lệ
+
+chưa breakdown hỗ trợ ngắn hạn
+
+Mode B: Breakout Add
+
+Dùng khi giá phá vỡ tiếp diễn.
+
+Điều kiện:
+
+xu hướng mạnh
+
+volume breakout tốt
+
+HTF xác nhận
+
+giá không bị chase quá xa
+
+8.2. Entry zone
+zone = signal.entry_price * entry_zone_pct
+within_zone = (signal.entry_price - zone) <= current_price <= (signal.entry_price + zone)
+8.3. Min add distance
+distance_from_position_entry = abs(current_price - position.entry_price) / position.entry_price
+pass_distance = distance_from_position_entry >= min_add_distance_pct
+8.4. Breakout add buffer
+
+Chỉ add breakout nếu:
+
+giá vừa vượt mức xác nhận
+
+không vượt quá breakout_add_buffer_pct so với trigger
+
+9. Điều kiện theo PnL vị thế hiện tại
+9.1. Mặc định an toàn
+
+Khuyến nghị:
+
+chỉ cho scale-in khi position hiện tại:
+
+đang lời nhẹ
+
+hoặc hòa vốn
+
+không bình quân giá xuống tùy tiện
+
+9.2. Rule đề xuất
+Cho LONG
+
+nếu unrealized_pnl_pct < 0:
+
+mặc định không scale-in
+
+chỉ exception nếu bật:
+
+allow_scale_in_when_pnl_negative = true
+
+và có chiến lược riêng cho DCA recovery
+
+Cho SHORT
+
+Tương tự.
+
+9.3. Khuyến nghị
+
+Với bản v1:
+
+không cho add khi vị thế đang âm
+
+chỉ cho:
+
+trend add
+
+breakout add
+
+momentum continuation add
+
+Điều này giúp tránh biến scale-in thành bình quân lỗ.
+
+10. Rule theo strategy
+10.1. Cách an toàn nhất
+
+Cho scale-in khi:
+
+cùng thesis lớn
+
+nhưng tín hiệu mới là một “setup tiếp diễn” hợp lệ
+
+Ví dụ:
+
+entry 1: trend_pullback
+
+entry 2: breakout_retest
+
+entry 3: momentum_continuation
+
+10.2. Hai chế độ
+Chế độ 1: Only different strategy
+
+tránh trùng thesis nhỏ
+
+phù hợp hệ thống multi-strategy
+
+Chế độ 2: Same strategy allowed if improved score
+
+Cho cùng strategy nếu:
+
+score mới cao hơn score cũ ít nhất X
+
+hoặc HTF alignment tốt hơn
+
+hoặc breakout quality mạnh hơn
+
+11. Tính size add
+11.1. Nguyên tắc
+
+Không add full-size như entry đầu.
+
+Nên dùng:
+
+giảm dần theo từng lần add
+
+hoặc theo score
+
+hoặc theo risk còn trống
+
+11.2. Công thức chung
+Risk-based
+available_symbol_risk = max_symbol_risk_usd - current_symbol_risk_usd
+available_portfolio_risk = max_portfolio_risk_usd - current_portfolio_risk_usd
+usable_risk = min(available_symbol_risk, available_portfolio_risk)
+
+stop_distance_pct = abs(current_price - stop_loss) / current_price
+raw_add_notional = usable_risk / stop_distance_pct
+Sau đó clamp:
+add_notional = min(raw_add_notional, max_add_notional_usd, remaining_symbol_exposure_room_usd)
+add_notional = max(add_notional, min_add_notional_usd)
+11.3. Ladder multiplier
+
+Ví dụ:
+
+entry đầu: 1.00x
+
+add 1: 0.75x
+
+add 2: 0.50x
+
+Hoặc:
+
+add 1: 100%
+
+add 2: 75%
+
+add 3: 50%
+
+11.4. Score-weighted
+
+Nếu quality_score cao:
+
+cho add gần mức tối đa
+
+Nếu chỉ vừa qua threshold:
+
+add size nhỏ hơn
+
+12. Stop loss và take profit sau khi scale-in
+12.1. Nguyên tắc
+
+Sau khi add, cần đánh giá lại toàn bộ:
+
+average entry mới
+
+total size mới
+
+risk mới
+
+TP/SL hiện tại có còn hợp lý không
+
+12.2. Có 3 mode
+Mode A: Giữ nguyên SL, giữ nguyên TP
+
+Dễ triển khai, nhưng có thể làm risk thay đổi mạnh.
+
+Mode B: Giữ thesis, tính lại TP/SL theo avg entry mới
+
+Khuyến nghị hơn.
+
+Mode C: Dùng manager riêng để recompute toàn bộ
+
+Tốt nhất cho bản chuyên nghiệp.
+
+12.3. Khuyến nghị v1
+
+Sau khi scale-in:
+
+giữ structural stop
+
+tính lại:
+
+risk amount
+
+R multiple
+
+partial TP levels
+
+break-even trigger
+
+13. Quy tắc không được scale-in
+
+Reject ngay nếu có một trong các điều kiện sau:
+
+đang có position ngược chiều
+
+symbol bị khóa giao dịch
+
+margin usage cao bất thường
+
+funding time quá gần và policy không cho add
+
+spread quá rộng
+
+slippage estimate quá cao
+
+signal quá cũ
+
+regime = chop
+
+position đang âm và mode recovery bị tắt
+
+scale-in count đã max
+
+current price quá gần stoploss
+
+đang có close signal / proactive exit
+
+còn pending order chưa khớp gây mơ hồ size
+
+14. Execution trên Binance Futures
+14.1. Cách thực thi
+
+Scale-in thực tế là:
+
+gửi thêm lệnh cùng chiều
+
+tăng positionAmt
+
+average entry thay đổi theo giá khớp
+
+14.2. Các lưu ý
+
+không tạo logic giả định “nhiều position độc lập” trên Binance one-way mode
+
+position manager phải hiểu:
+
+nhiều lệnh fill
+
+nhưng chỉ có 1 aggregate position theo side
+
+14.3. Loại order
+
+Có thể hỗ trợ:
+
+Market order
+
+Limit maker
+
+Limit aggressive
+
+TWAP mini split cho size lớn
+
+14.4. Khuyến nghị v1
+
+Dùng:
+
+MARKET cho tín hiệu breakout mạnh
+
+LIMIT cho pullback add
+
+15. State machine đề xuất
+15.1. Position states
+NEW
+OPEN
+SCALE_IN_ELIGIBLE
+SCALE_IN_COOLDOWN
+SCALE_IN_BLOCKED
+REDUCE_PENDING
+EXIT_PENDING
+CLOSED
+15.2. Chuyển trạng thái
+
+OPEN -> SCALE_IN_ELIGIBLE
+
+khi đủ tuổi, không pending exit, chưa max scale-ins
+
+SCALE_IN_ELIGIBLE -> SCALE_IN_COOLDOWN
+
+sau khi vừa add
+
+SCALE_IN_COOLDOWN -> SCALE_IN_ELIGIBLE
+
+sau cooldown
+
+bất kỳ -> SCALE_IN_BLOCKED
+
+khi risk vượt ngưỡng hoặc có close signal
+
+16. Pseudocode
+def evaluate_scale_in(signal, position, portfolio, market_state, config):
+    if not config.scale_in.enabled:
+        return reject("scale_in_disabled")
+
+    if position is None:
+        return reject("no_existing_position")
+
+    if signal.side != position.side:
+        return reject("opposite_side_signal")
+
+    if position.scale_in_count >= config.scale_in.max_scale_in_times:
+        return reject("max_scale_in_reached")
+
+    if position_age_seconds(position) < config.scale_in.min_position_age_seconds:
+        return reject("position_too_new")
+
+    if position_age_hours(position) > config.scale_in.max_position_age_hours:
+        return reject("position_too_old")
+
+    if has_pending_reduce_or_exit(position):
+        return reject("exit_or_reduce_pending")
+
+    if not signal_is_fresh(signal, config.scale_in.require_signal_freshness_seconds):
+        return reject("stale_signal")
+
+    if signal.quality_score < config.scale_in.min_signal_score_to_scale_in:
+        return reject("signal_score_too_low")
+
+    if signal.confidence_score < config.scale_in.min_confidence_to_scale_in:
+        return reject("signal_confidence_too_low")
+
+    if not regime_allowed(signal, market_state, config):
+        return reject("regime_blocked")
+
+    if position.unrealized_pnl < 0 and not config.scale_in.allow_scale_in_when_pnl_negative:
+        return reject("negative_pnl_scale_in_blocked")
+
+    if not price_rule_pass(signal, position, market_state.current_price, config):
+        return reject("price_rule_failed")
+
+    risk_check = check_risk_after_add(position, portfolio, signal, config)
+    if not risk_check.allowed:
+        return reject(risk_check.reason)
+
+    add_notional = calculate_add_size(position, portfolio, signal, config, risk_check)
+    if add_notional <= 0:
+        return reject("add_size_zero")
+
+    add_qty = notional_to_qty(add_notional, market_state.current_price, signal.symbol)
+
+    return approve(
+        action="ADD_TO_POSITION",
+        add_qty=add_qty,
+        add_notional=add_notional,
+        reason="smart_scale_in_passed"
+    )
+17. Journal / logging bắt buộc
+
+Mỗi lần scale-in cần log rõ:
+
+symbol
+
+side
+
+current price
+
+existing qty
+
+existing avg entry
+
+new signal strategy
+
+signal score
+
+signal confidence
+
+scale_in_count trước và sau
+
+add notional
+
+add qty
+
+expected avg entry
+
+reason pass / reject
+
+risk snapshot trước và sau
+
+Ví dụ:
+
+{
+  "event": "scale_in_decision",
+  "symbol": "BTCUSDT",
+  "side": "LONG",
+  "action": "ADD_TO_POSITION",
+  "reason": "score_ok_regime_ok_risk_ok",
+  "existing_qty": 0.012,
+  "existing_entry": 64250.0,
+  "current_price": 64420.0,
+  "signal_strategy": "breakout_retest",
+  "signal_score": 0.81,
+  "scale_in_count_before": 0,
+  "add_qty": 0.006,
+  "expected_avg_entry": 64306.7
+}
+18. Backtest / simulation requirements
+
+Cần test ít nhất các case sau:
+
+18.1. Case hợp lệ
+
+có vị thế nhỏ
+
+tín hiệu mới tốt
+
+còn room exposure
+
+scale-in thành công
+
+18.2. Case bị chặn do max scale-in
+
+đã add đủ số lần
+
+18.3. Case bị chặn do negative pnl
+
+position đang lỗ
+
+config không cho recovery add
+
+18.4. Case bị chặn do risk limit
+
+add xong vượt risk symbol
+
+18.5. Case bị chặn do giá quá sát entry cũ
+
+không add vô nghĩa
+
+18.6. Case breakout add
+
+add hợp lệ khi breakout xác nhận
+
+18.7. Case pending exit
+
+không cho add khi đang chuẩn bị thoát
+
+19. Metric cần theo dõi
+
+Sau khi rollout cần theo dõi:
+
+số tín hiệu scale-in được xét
+
+tỷ lệ pass / reject
+
+lý do reject phổ biến
+
+pnl của trade có scale-in vs trade không scale-in
+
+max drawdown trước và sau khi bật tính năng
+
+average R multiple
+
+tỷ lệ scale-in làm tăng profit
+
+tỷ lệ scale-in làm tăng thua lỗ
+
+average add count / position
+
+20. Khuyến nghị rollout
+Giai đoạn 1
+
+Chỉ bật:
+
+scale-in cùng chiều
+
+chỉ khi position đang lời hoặc hòa vốn
+
+max 1 lần add
+
+risk-based size
+
+reject mọi case negative pnl
+
+Giai đoạn 2
+
+Mở rộng:
+
+max 2 lần add
+
+hỗ trợ breakout add
+
+dynamic score-weighted sizing
+
+Giai đoạn 3
+
+Nâng cấp:
+
+partial TP aware
+
+trailing stop aware
+
+regime-aware advanced
+
+reflection engine đánh giá scale-in quality
+
+21. File / code changes đề xuất
+21.1. Thêm file mới
+core/position/scale_in_engine.py
+core/position/scale_in_models.py
+core/risk/symbol_exposure_manager.py
+tests/test_scale_in_engine.py
+docs/smart-scale-in-binance-futures.md
+21.2. Cập nhật file hiện có
+core/execution/binance_futures_executor.py
+core/portfolio/position_manager.py
+core/signals/signal_router.py
+core/config/settings.py
+core/review/review_positions_and_act.py
+22. Acceptance criteria
+
+Tính năng được xem là đạt khi:
+
+Có 1 position nhỏ trên symbol, tín hiệu mới tốt, còn room risk → hệ thống add được.
+
+Không tạo position record độc lập sai logic trên Binance Futures.
+
+Khi add xong, qty tổng và avg entry cập nhật đúng.
+
+Không add nếu đang âm và config recovery off.
+
+Không add nếu vượt symbol exposure / risk limit.
+
+Có log đầy đủ lý do pass / reject.
+
+Backtest cho thấy scale-in không làm tăng drawdown quá mức đã định.
+
+23. Bản config khuyến nghị ban đầu
+{
+  "scale_in": {
+    "enabled": true,
+    "allow_same_symbol_scale_in": true,
+    "allow_only_same_side": true,
+    "max_scale_in_times": 1,
+    "max_total_entries_per_position": 2,
+    "min_signal_score_to_scale_in": 0.78,
+    "min_confidence_to_scale_in": 0.75,
+    "require_signal_freshness_seconds": 180,
+    "cooldown_between_scale_ins_seconds": 900,
+    "allow_scale_in_when_pnl_negative": false,
+    "allow_scale_in_when_pnl_positive": true,
+    "min_position_age_seconds": 180,
+    "max_position_age_hours": 24
+  },
+  "scale_in_risk": {
+    "max_symbol_exposure_pct_of_equity": 0.12,
+    "max_symbol_margin_pct_of_equity": 0.06,
+    "max_symbol_risk_pct_of_equity": 0.008,
+    "max_portfolio_risk_pct_of_equity": 0.03,
+    "max_add_notional_pct_of_existing": 0.75,
+    "min_add_notional_usd": 25,
+    "max_add_notional_usd": 150,
+    "max_total_position_notional_usd": 500
+  },
+  "scale_in_price_rules": {
+    "entry_zone_pct": 0.004,
+    "min_add_distance_pct": 0.003,
+    "max_chase_distance_from_signal_entry_pct": 0.004,
+    "require_better_or_equal_price": false,
+    "allow_breakout_add": true,
+    "breakout_add_buffer_pct": 0.0015
+  },
+  "scale_in_position_rules": {
+    "reject_if_reduce_only_pending": true,
+    "reject_if_close_signal_active": true,
+    "reject_if_stoploss_too_close": true,
+    "min_remaining_distance_to_sl_pct": 0.004,
+    "reject_if_liquidation_distance_pct_below": 0.03,
+    "reject_if_position_in_recovery_mode": true
+  },
+  "scale_in_strategy_rules": {
+    "add_only_different_strategy": false,
+    "allow_same_strategy_if_score_improves_by": 0.10,
+    "allowed_regimes": ["trend", "breakout", "momentum"],
+    "blocked_regimes": ["chop", "high_noise"],
+    "require_htf_alignment": true,
+    "require_same_direction_bias": true
+  },
+  "scale_in_sizing": {
+    "mode": "risk_based",
+    "fixed_add_usd": 50,
+    "ladder_multipliers": [1.0, 0.75],
+    "score_weighted": true,
+    "pnl_weighted": false,
+    "volatility_adjusted": true
+  }
+}
+24. Kết luận thiết kế
+
+Cốt lõi của spec này là:
+
+không dùng “số position” để chặn add
+
+chuyển sang quản lý scale-in theo risk + exposure + quality
+
+tương thích đúng với Binance Futures:
+
+1 logical position / side / symbol
+
+add bằng cách tăng size vị thế hiện có
+
+tránh biến scale-in thành bình quân lỗ
+
+ưu tiên:
+
+continuation
+
+breakout
+
+trend reinforcement

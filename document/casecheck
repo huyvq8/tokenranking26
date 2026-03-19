@@ -1,0 +1,84 @@
+Implement a profit protection and proactive exit module for open winning positions.
+
+Business case:
+- A long position is open and already has a valid TP/SL.
+- When unrealized profit reaches a strong threshold (example: >= 1.5R or >= 40% ROI),
+  the system must enter profit_protection_mode.
+- In profit_protection_mode:
+  1. Stop loss should be moved up to lock in profit.
+  2. Optional partial take profit may be executed.
+  3. The system must monitor for confirmed reversal, not just a small pullback.
+
+Important distinction:
+- Do not close on weak pullback.
+- Close proactively only on confirmed reversal.
+
+Define confirmed reversal using an exit score, for example:
+- close below short EMA / MA
+- break of recent swing low
+- bearish engulfing candle
+- volume spike on bearish candle
+- lower high + lower low structure
+- momentum weakening after expansion move
+
+Requirements:
+- Add a new module: proactive_exit_engine.py
+- Add config for:
+  - profit_protection_activation_r
+  - partial_take_profit_pct
+  - trailing_sl_mode
+  - proactive_exit_threshold
+  - reversal signals weights
+- Log every action with reason:
+  - moved_sl_to_profit
+  - partial_tp_taken
+  - proactive_exit_triggered
+  - reversal_exit_score
+- Distinguish between:
+  - normal pullback
+  - confirmed reversal
+- Only trigger proactive exit when the position is already in profit protection mode.
+- Return a clear explanation object for dashboard display.
+
+
+Implement a profit protection and proactive exit module for open winning positions.
+
+Business case:
+- A long position is open and already has a valid TP/SL.
+- When unrealized profit reaches a strong threshold (example: >= 1.5R or >= 40% ROI),
+  the system must enter profit_protection_mode.
+- In profit_protection_mode:
+  1. Stop loss should be moved up to lock in profit.
+  2. Optional partial take profit may be executed.
+  3. The system must monitor for confirmed reversal, not just a small pullback.
+
+Important distinction:
+- Do not close on weak pullback.
+- Close proactively only on confirmed reversal.
+
+Define confirmed reversal using an exit score, for example:
+- close below short EMA / MA
+- break of recent swing low
+- bearish engulfing candle
+- volume spike on bearish candle
+- lower high + lower low structure
+- momentum weakening after expansion move
+
+Requirements:
+- Add a new module: proactive_exit_engine.py
+- Add config for:
+  - profit_protection_activation_r
+  - partial_take_profit_pct
+  - trailing_sl_mode
+  - proactive_exit_threshold
+  - reversal signals weights
+- Log every action with reason:
+  - moved_sl_to_profit
+  - partial_tp_taken
+  - proactive_exit_triggered
+  - reversal_exit_score
+- Distinguish between:
+  - normal pullback
+  - confirmed reversal
+- Only trigger proactive exit when the position is already in profit protection mode.
+- Return a clear explanation object for dashboard display.

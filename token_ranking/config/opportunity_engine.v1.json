@@ -1,0 +1,17 @@
+{
+  "universe_mode": "futures_only",
+  "allowed_quote_assets": ["USDT"],
+  "exclude_stablecoins": true,
+  "exclude_leveraged_tokens": true,
+  "min_listing_days": 30,
+  "min_avg_daily_volume_usd": 500000,
+  "min_ohlcv_bars": 100,
+  "timeframes": ["5m", "15m", "1h", "4h", "1d"],
+  "top_n_per_watchlist": 20,
+  "scoring_weights": {
+    "trendability": 0.35,
+    "tradeability": 0.30,
+    "setup_readiness": 0.35
+  },
+  "server_port": 8502
+}

@@ -1,0 +1,233 @@
+ 1. Cache positionRisk ngắn hạn hoặc gom đọc 1 lần/cycle
+
+Trong log cũ, positionRisk vẫn là request khá thường xuyên.
+
+Nếu current cycle đang gọi positionRisk nhiều hơn 1 lần ở các nhánh khác nhau, nên:
+
+gom về 1 lần/cycle
+
+truyền snapshot xuống các hàm con
+
+Nếu vẫn chỉ 1 lần/cycle, có thể tạm giữ.
+Nhưng tốt hơn là:
+
+TTL 3–5 giây nếu cycle 10 giây
+
+hoặc snapshot per cycle context
+
+Ý tưởng:
+
+cycle_ctx.position_risk_snapshot
+cycle_ctx.balance_snapshot
+cycle_ctx.market_snapshot
+
+Như vậy trong cùng 1 cycle, mọi nhánh dùng chung dữ liệu.
+
+2. Thêm cache/invalidate cho open orders
+
+Nếu bot có kiểm tra TP/SL, reduce-only, stop orders thường xuyên thì nên có:
+
+OPEN_ORDERS_CACHE[symbol] = ...
+
+TTL ngắn 3–10 giây
+
+invalidate khi place/cancel/amend order
+
+Vì nhiều hệ thống bị tốn request do cứ hỏi lại “đã có TP/SL chưa?”.
+
+3. AI cooldown nên có thêm trigger phá cooldown
+
+10 phút là tốt, nhưng nên cho phép vượt cooldown khi có biến lớn, ví dụ:
+
+PnL đổi bucket rõ rệt: +0.5 -> +2.0, +0.2 -> -1.2
+
+gần SL/TP trong phạm vi nhỏ
+
+nến 1h vừa đóng
+
+reversal score tăng mạnh
+
+phát hiện volatility spike
+
+Mô hình tốt là:
+
+if in_cooldown and not significant_state_change:
+    skip_ai()
+else:
+    call_ai()
+
+Như vậy vừa tiết kiệm, vừa không bị “mù” khi thị trường đổi nhanh.
+
+4. Klines cache nên dựa thêm vào candle boundary
+
+Hiện bạn đang dùng TTL 120s và 600s, tốt rồi.
+Nhưng tốt hơn nữa là kết hợp:
+
+TTL
+
+hoặc phát hiện candle mới
+
+Ví dụ:
+
+1h: nếu chưa sang nến mới thì dùng cache
+
+khi sang giờ mới thì refresh ngay
+
+4h cũng tương tự
+
+Cách này tốt hơn TTL thuần, vì hệ thống sẽ nhạy đúng lúc cần nhạy.
+
+5. Tách “review position” và “scan entry”
+
+Hiện log cho thấy cùng cycle bot vừa:
+
+review vị thế đang mở
+
+vừa scan tín hiệu mới cho symbol đó
+
+Sau khi đã có vị thế và max_per_symbol=1, phần scan entry cho chính symbol đó có thể giảm tần suất hoặc bỏ bớt.
+
+Ví dụ:
+
+review open position: mỗi 10s
+
+rescan entry cùng symbol đang mở: mỗi 60–120s
+
+hoặc chỉ scan để phục vụ scale-in nếu feature đó bật
+
+Điều này giúp giảm thêm quote/indicator/AI ở phần “không thể vào lệnh mới nhưng vẫn cứ scan”.
+
+6. Thêm metric thống kê request để đo hiệu quả thật
+
+Đây là phần rất nên có trước khi sang Mức 2.
+
+Nên log/count theo chu kỳ 1 phút hoặc 5 phút:
+
+tổng request Binance
+
+request theo endpoint
+
+cache hit/miss
+
+OpenAI calls
+
+requests bị lỗi
+
+avg cycle duration
+
+Ví dụ:
+
+[Metrics/5m]
+binance.total=84
+binance.time=1
+binance.balance=5
+binance.positionRisk=30
+binance.klines=6
+binance.quote=24
+cache.balance.hit=25 miss=5
+cache.kline.hit=40 miss=6
+openai.calls=1
+cycle.avg_ms=820
+
+Có metric này, bạn sẽ biết chính xác tối ưu nào hiệu quả nhất.
+
+Ưu tiên bước tiếp theo
+
+Nếu chọn theo hiệu quả / công sức, tôi xếp như sau:
+
+Ưu tiên 1
+
+Gom snapshot per-cycle + tránh gọi lặp trong cùng cycle
+
+Đây là bước dễ, ít rủi ro, hiệu quả thấy ngay.
+
+Ưu tiên 2
+
+Thêm metrics request/cache hit
+
+Để đo thực tế chứ không chỉ ước lượng.
+
+Ưu tiên 3
+
+Candle-boundary refresh cho klines
+
+Giúp tối ưu hơn mà vẫn đúng logic trading.
+
+Ưu tiên 4
+
+WebSocket giá realtime
+
+Đây là bước nhảy lớn nhất về kiến trúc.
+
+Ưu tiên 5
+
+User Data Stream cho account/position
+
+Bước này rất đáng giá nhưng cần xử lý reconnect, state reconciliation, event ordering.
+
+Cảnh báo nhỏ cần kiểm tra
+
+Có 3 chỗ bạn nên test kỹ sau tối ưu:
+
+A. Balance cache có làm sizing sai sau funding/fee không
+
+TTL 60s thường ổn, nhưng hãy test:
+
+vừa có trade fill
+
+vừa bị fee/funding
+
+bot sizing lệnh tiếp theo có dùng số dư cũ không
+
+Nếu có rủi ro, giữ invalidate sau trade là đủ tốt; thêm reconcile định kỳ ngắn là ổn.
+
+B. Hedge mode cache khi user đổi mode thủ công trên Binance
+
+Nếu user tự đổi trong UI Binance trong lúc bot chạy, cache 30 phút có thể lệch.
+Cách xử lý:
+
+khi order bị lỗi liên quan positionSide, force refresh hedge mode cache rồi retry 1 lần
+
+C. AI cooldown có bỏ lỡ tình huống exit sớm không
+
+Cần đảm bảo:
+
+rule engine đủ mạnh để xử lý stop/protect profit
+
+AI chỉ là lớp reasoning nâng cao, không phải lớp bảo vệ sống còn
+
+Nếu rule engine đã lo phần risk thì cooldown 10 phút là ổn.
+
+Đề xuất cấu trúc Mức 2
+
+Khi bạn sang bước tiếp theo, tôi khuyên thiết kế thành 4 lớp rõ ràng:
+
+1. MarketStreamService
+
+websocket mark price / miniTicker / kline
+
+cập nhật state local
+
+2. AccountStateService
+
+startup snapshot balance/positions/open orders
+
+user data stream
+
+reconcile REST mỗi vài phút
+
+3. DecisionEngine
+
+đọc local state
+
+chạy rules nhanh mỗi cycle
+
+không phụ thuộc trực tiếp REST
+
+4. AIReviewService
+
+chỉ chạy theo event
+
+có cooldown
+
+có state-change trigger
