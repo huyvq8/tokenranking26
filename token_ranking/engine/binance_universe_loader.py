@@ -4,9 +4,7 @@ Primary universe source per token_opportunity_ranking_engine.md.
 """
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass
-from pathlib import Path
 
 import httpx
 
@@ -27,6 +25,7 @@ class SymbolInfo:
     quote_volume_24h: float = 0.0
     price_change_percent_24h: float = 0.0
     last_price: float = 0.0
+    onboard_date_ms: int | None = None  # Binance futures: onboardDate
 
 
 def _symbol_from_binance(s: str) -> str:
@@ -57,6 +56,8 @@ def load_futures_universe() -> list[SymbolInfo]:
         status = sym_info.get("status", "")
         if status != "TRADING":
             continue
+        onboard = sym_info.get("onboardDate")
+        onboard_ms = int(onboard) if onboard is not None else None
         result.append(
             SymbolInfo(
                 symbol=sym,
@@ -65,6 +66,7 @@ def load_futures_universe() -> list[SymbolInfo]:
                 base_asset=_symbol_from_binance(sym),
                 quote_asset="USDT",
                 is_eligible=True,
+                onboard_date_ms=onboard_ms,
             )
         )
     return result
@@ -87,6 +89,8 @@ def load_spot_universe() -> list[SymbolInfo]:
         status = sym_info.get("status", "")
         if status != "TRADING":
             continue
+        # Spot: some symbols expose listing time in filters or not — optional
+        onboard_ms = None
         result.append(
             SymbolInfo(
                 symbol=sym,
@@ -95,6 +99,7 @@ def load_spot_universe() -> list[SymbolInfo]:
                 base_asset=_symbol_from_binance(sym),
                 quote_asset="USDT",
                 is_eligible=True,
+                onboard_date_ms=onboard_ms,
             )
         )
     return result

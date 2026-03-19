@@ -20,7 +20,6 @@ from typing import Any
 
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse
-from fastapi.staticfiles import StaticFiles
 
 from engine.pipeline import run_pipeline, load_config
 from engine.opportunity_ranker import OpportunityRow
@@ -29,38 +28,29 @@ from engine.watchlist_builder import WatchlistEntry
 app = FastAPI(title="Token Opportunity Ranking Engine", version="1.0")
 
 # Cache result; refresh via GET /api/refresh
-_cached: dict[str, Any] = {"scored": [], "watchlists": {}, "at": None}
+_cached: dict[str, Any] = {"scored": [], "watchlists": {}, "candidates": [], "at": None}
 
 
 def _ensure_cache() -> None:
     if _cached["at"] is not None:
         return
     try:
-        scored, watchlists = run_pipeline()
+        scored, watchlists, candidates = run_pipeline()
         _cached["scored"] = scored
         _cached["watchlists"] = watchlists
+        _cached["candidates"] = candidates
         _cached["at"] = datetime.utcnow().isoformat()
     except Exception:
         _cached["scored"] = []
         _cached["watchlists"] = {}
+        _cached["candidates"] = []
         _cached["at"] = datetime.utcnow().isoformat()
 
 
 def _row_to_dict(r: OpportunityRow) -> dict:
-    return {
-        "symbol": r.symbol,
-        "base_asset": r.base_asset,
-        "market_type": r.market_type,
-        "trendability_score": r.trendability_score,
-        "tradeability_score": r.tradeability_score,
-        "setup_readiness_score": r.setup_readiness_score,
-        "final_score": r.final_score,
-        "recommended_strategy": r.recommended_strategy,
-        "regime": r.regime,
-        "price": r.price,
-        "change_24h": r.change_24h,
-        "volume_24h": r.volume_24h,
-    }
+    d = r.to_api_dict()
+    d.pop("features_debug", None)
+    return d
 
 
 def _entry_to_dict(e: WatchlistEntry) -> dict:
@@ -72,6 +62,10 @@ def _entry_to_dict(e: WatchlistEntry) -> dict:
         "score": e.score,
         "strategy": e.strategy,
         "regime": e.regime,
+        "regime_detail": e.regime_detail,
+        "token_type": e.token_type,
+        "shortability": e.shortability,
+        "hedge_policy": e.hedge_policy,
         "change_24h": e.change_24h,
         "volume_24h": e.volume_24h,
         "price": e.price,
@@ -89,11 +83,17 @@ def refresh():
     """Reload universe, score, and rebuild watchlists."""
     global _cached
     try:
-        scored, watchlists = run_pipeline()
+        scored, watchlists, candidates = run_pipeline()
         _cached["scored"] = scored
         _cached["watchlists"] = watchlists
+        _cached["candidates"] = candidates
         _cached["at"] = datetime.utcnow().isoformat()
-        return {"ok": True, "scored_count": len(scored), "at": _cached["at"]}
+        return {
+            "ok": True,
+            "scored_count": len(scored),
+            "candidates_count": len(candidates),
+            "at": _cached["at"],
+        }
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
@@ -123,6 +123,13 @@ def get_watchlists():
             for k, v in wl.items()
         },
     }
+
+
+@app.get("/api/candidates")
+def get_candidates():
+    """Top deduplicated candidates for Strategy Router / execution (also written to out/latest_candidates.json)."""
+    _ensure_cache()
+    return {"at": _cached["at"], "candidates": _cached.get("candidates", [])}
 
 
 @app.get("/api/watchlists/{list_type}")

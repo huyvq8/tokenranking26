@@ -29,6 +29,10 @@ class WatchlistEntry:
     change_24h: float
     volume_24h: float
     price: float
+    token_type: str = ""
+    shortability: str = "allowed"
+    hedge_policy: str = "restricted"
+    regime_detail: str = ""
 
 
 def _select_for_list(rows: list[OpportunityRow], list_type: str) -> list[OpportunityRow]:
@@ -37,9 +41,18 @@ def _select_for_list(rows: list[OpportunityRow], list_type: str) -> list[Opportu
     if list_type == "breakout":
         return [r for r in rows if r.regime == "high_momentum" and r.change_24h > 5]
     if list_type == "pullback":
-        return [r for r in rows if r.regime == "balanced" and -6 < r.change_24h < -2]
+        # Meme: breakout follow only — skip mean-reversion-style pullback list
+        return [
+            r
+            for r in rows
+            if r.regime == "balanced" and -6 < r.change_24h < -2 and r.token_type != "meme"
+        ]
     if list_type == "short":
-        return [r for r in rows if r.regime == "risk_off" and r.change_24h < -3]
+        return [
+            r
+            for r in rows
+            if r.regime == "risk_off" and r.change_24h < -3 and r.shortability != "disabled"
+        ]
     if list_type == "low_risk":
         return [r for r in rows if abs(r.change_24h) < 4 and r.tradeability_score > 0.5]
     if list_type == "high_liquidity":
@@ -76,6 +89,10 @@ def build_watchlists(
                 change_24h=r.change_24h,
                 volume_24h=r.volume_24h,
                 price=r.price,
+                token_type=r.token_type,
+                shortability=r.shortability,
+                hedge_policy=r.hedge_policy,
+                regime_detail=r.regime_detail,
             )
             for i, r in enumerate(selected)
         ]
