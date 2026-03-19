@@ -2,6 +2,16 @@
 
 Hệ thống danh sách token có khả năng **sắp có dấu hiệu vào lệnh cao nhất** theo từng loại / từng chiến thuật. Chỉ quét symbol **Binance** (Futures USDT mặc định), chấm điểm Trendability / Tradeability / Setup Readiness và xây các watchlist theo strategy.
 
+**Repo GitHub (clone độc lập):** [github.com/huyvq8/tokenranking26](https://github.com/huyvq8/tokenranking26)
+
+Nếu bạn phát triển trong monorepo `TradeAuto`, sau khi sửa `token_ranking/` có thể đẩy lên repo trên bằng (từ thư mục gốc `TradeAuto`):
+
+```powershell
+git subtree push --prefix=token_ranking tokenranking main
+```
+
+*(Remote `tokenranking` trỏ tới URL trên; thêm một lần: `git remote add tokenranking https://github.com/huyvq8/tokenranking26.git`.)*
+
 ## Chạy
 
 - **Port mặc định:** 8502 (chạy tách biệt dashboard chính).
