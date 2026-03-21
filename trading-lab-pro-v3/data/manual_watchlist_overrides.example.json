@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "entries": [
+    { "symbol": "BTC", "mode": "always_include" },
+    { "symbol": "ETH", "mode": "always_include" },
+    { "symbol": "SOL", "mode": "normal" }
+  ]
+}

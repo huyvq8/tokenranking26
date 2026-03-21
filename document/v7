@@ -1,0 +1,387 @@
+# TASK: Build one big upgrade to solve both major weaknesses
+# File name: docs/audit/autonomous-regime-aware-trading-brain-v4.md
+
+Bối cảnh:
+Repo đã có:
+- expert-decision-behavior-framework.md
+- expert-trading-brain-spec.md
+- config/brain.v1.example.json
+
+Nhưng hiện tại hệ thống vẫn còn 2 điểm yếu lớn:
+
+1. Quá config-driven:
+- còn quá nhiều weights / caps / thresholds / playbook values trong config
+- hệ thống vẫn chủ yếu là deterministic scoring engine + rule mapping
+- chưa đủ “thông minh” để tự quyết khi nào nên nới/lỏng/siết các điều kiện
+
+2. Chưa đủ mạnh trong việc phát hiện token / market đổi trạng thái đột ngột:
+- breakout đẹp có thể chuyển sang failed breakout rất nhanh
+- token có thể từ momentum → exhaustion → panic unwind chỉ trong thời gian ngắn
+- market context có thể bị BTC / funding / liquidity event phá thesis cũ trước khi hit SL
+- hệ thống cần nhận ra sớm và xử lý trước khi thua lớn
+
+Hãy viết một file spec mới để giải quyết cả hai vấn đề này trong cùng một lần big update.
+
+---
+
+# MỤC TIÊU CỦA V4
+
+Biến hệ thống từ:
+
+- config-driven deterministic trading engine
+
+thành:
+
+- autonomous regime-aware trading brain
+- state-driven instead of threshold-driven
+- adaptive within safe boundaries
+- able to detect context break / change-point quickly
+- able to switch policy mode automatically
+
+---
+
+# PHẦN 1 — CRITIQUE OF V3 / CURRENT BRAIN
+
+Trước tiên phải chỉ rõ vì sao v3 chưa đủ:
+
+1. Những phần nào còn quá phụ thuộc vào config số học
+2. Những phần nào là reactive thay vì state-aware
+3. Những tình huống nào hệ thống hiện tại có thể phản ứng quá chậm
+4. Vì sao reversal_risk + regime_shift rule hiện tại vẫn chưa đủ để gọi là “chuyên gia”
+
+Yêu cầu:
+- chỉ rõ những field/config hiện đang gây cảm giác “bot thông minh giả”
+- phân loại:
+  - core safety config (nên giữ)
+  - operational config (nên giảm)
+  - adaptive config (nên internalize into policy layer)
+
+---
+
+# PHẦN 2 — V4 ARCHITECTURE OVERVIEW
+
+Thiết kế kiến trúc mới với 2 lớp lớn bổ sung vào brain hiện tại:
+
+## 2.1 Meta-Policy Layer
+Tầng quyết định hệ thống đang ở mode nào, ví dụ:
+- DEFENSIVE
+- NORMAL
+- AGGRESSIVE
+- CAPITAL_PRESERVATION
+- EXIT_ONLY
+
+Meta-policy phải dùng:
+- market state
+- portfolio stress
+- recent execution quality
+- recent regime stability
+- BTC context
+- anomaly / shock flags
+
+Output:
+- active policy mode
+- policy confidence
+- reason codes
+- policy TTL hoặc re-evaluate cadence
+
+## 2.2 Change-Point / Regime-Shift Detection Layer
+Thiết kế một tầng chuyên phát hiện:
+- breakout failure
+- exhaustion
+- volatility shock
+- liquidity vacuum
+- BTC-led market break
+- funding/OI crowding break
+- thesis invalidation before stop-loss
+
+Output:
+- change_point_score
+- context_break_flag
+- shift_type
+- urgency_level
+- recommended protective action
+
+---
+
+# PHẦN 3 — STATE INFERENCE ENGINE
+
+Hệ thống không chỉ đọc feature rời rạc, mà phải suy ra state hiện tại.
+
+Thiết kế state inference cho ít nhất các state sau:
+
+## 3.1 Market states
+- RISK_ON_TRENDING
+- RISK_ON_EXHAUSTING
+- BALANCED
+- RISK_OFF
+- SHOCK / UNSTABLE
+
+## 3.2 Token states
+- CONTINUATION
+- EARLY_BREAKOUT
+- LATE_BREAKOUT
+- EXHAUSTION
+- FAILED_BREAKOUT
+- MEAN_REVERSION_CANDIDATE
+- PANIC_UNWIND
+- DEAD_CHOP
+
+## 3.3 Position states
+- THESIS_HEALTHY
+- THESIS_STRETCHED
+- THESIS_WEAK
+- THESIS_BROKEN
+- PROFIT_PROTECTED
+- EXIT_URGENT
+
+Với mỗi state:
+- input features nào dùng
+- logic suy ra state
+- confidence score
+- persistence / hysteresis rule để tránh flip liên tục
+
+---
+
+# PHẦN 4 — META-POLICY ADAPTATION
+
+Thiết kế cách hệ thống tự điều chỉnh hành vi mà không cần quá nhiều config rải rác.
+
+## 4.1 Những gì được adaptive
+- entry strictness
+- score threshold offset
+- scale-in allowance
+- trailing aggressiveness
+- partial TP behavior
+- position sizing multiplier
+- no-trade sensitivity
+
+## 4.2 Những gì KHÔNG được adaptive
+- max leverage hard cap
+- max daily drawdown hard cap
+- kill switch hard cap
+- max portfolio exposure hard cap
+- forbidden strategies / symbols
+
+## 4.3 Policy mode matrix
+Tạo bảng:
+- mode
+- đặc điểm thị trường điển hình
+- entry behavior
+- management behavior
+- size multiplier
+- allowed actions
+- disabled actions
+
+Ví dụ:
+- DEFENSIVE: skip nhiều hơn, no scale-in, tighten trail
+- AGGRESSIVE: cho continuation setups tốt, larger hold tolerance
+- CAPITAL_PRESERVATION: reduce exposure, partial TP faster
+- EXIT_ONLY: cấm entry mới, chỉ quản trị thoát
+
+## 4.4 Policy switching rules
+Phải rõ:
+- điều kiện vào mode
+- điều kiện thoát mode
+- cooldown để tránh bật/tắt liên tục
+- emergency override
+
+---
+
+# PHẦN 5 — CHANGE-POINT / CONTEXT-BREAK DETECTION
+
+Đây là phần quan trọng nhất cho token đổi trạng thái đột ngột.
+
+Thiết kế các detector tối thiểu:
+
+## 5.1 Price structure break
+Ví dụ:
+- failed breakout
+- loss of last impulse low/high
+- close back into range
+- rejection after extension
+
+## 5.2 Participation break
+- relative volume collapse
+- spike rồi hụt thanh khoản
+- spread/slippage proxy xấu lên
+
+## 5.3 Market leader break
+- BTC state đổi mạnh
+- BTC dump / squeeze kéo alt invalidation
+
+## 5.4 Derivatives crowding break
+- funding cực đoan
+- OI divergence nếu có
+- crowded positioning unwind
+
+## 5.5 Abnormal shock detector
+- move speed bất thường
+- volatility jump
+- gap-like behavior
+- sudden state divergence from previous bars
+
+Với mỗi detector:
+- input
+- logic
+- output score
+- false positive guard
+- response priority
+
+---
+
+# PHẦN 6 — PROTECTIVE REFLEX LAYER
+
+Khi context_break_flag hoặc change_point_score đủ cao, hệ thống phải phản xạ nhanh.
+
+Thiết kế reflex actions theo mức độ:
+
+## 6.1 LOW urgency
+- block scale-in
+- reduce entry score
+- arm tighter trail
+
+## 6.2 MEDIUM urgency
+- reduce partial
+- tighten stop
+- suspend new entries same symbol
+- downgrade policy mode
+
+## 6.3 HIGH urgency
+- force reduce
+- force exit
+- portfolio de-risk
+- switch to EXIT_ONLY
+
+Yêu cầu:
+- rõ priority
+- rõ điều kiện kích hoạt
+- rõ rollback condition khi shock qua đi
+
+---
+
+# PHẦN 7 — CONFIG REDUCTION STRATEGY
+
+Rất quan trọng: phải chỉ rõ cách giảm sự phụ thuộc vào config.
+
+Hãy thiết kế lại config theo 3 tầng:
+
+## 7.1 Hard safety config (rất ít, hiếm đổi)
+Ví dụ:
+- max drawdown
+- leverage cap
+- exposure cap
+- kill switch
+- replay / approval constraints
+
+## 7.2 Policy templates
+Không phải 100 ngưỡng rời rạc.
+Chỉ là vài template mode:
+- defensive
+- normal
+- aggressive
+- capital_preservation
+- exit_only
+
+## 7.3 Learned / adaptive internal state
+Không lưu thành config production thường xuyên.
+Lưu như:
+- policy state
+- detector baselines
+- confidence priors
+- recent regime stability
+- proposal candidates
+
+Phải nêu rõ:
+- field nào bỏ khỏi brain.v1.json
+- field nào giữ
+- field nào chuyển sang runtime adaptive state
+
+---
+
+# PHẦN 8 — LEARNING LOOP FOR ADAPTIVE POLICY
+
+Thiết kế closed-loop mới:
+
+- không chỉ học lệnh thắng/thua
+- mà học:
+  - policy mode nào hiệu quả trong regime nào
+  - detector nào phát hiện sớm / quá trễ
+  - phản xạ nào cứu được lệnh
+  - false alarm nào làm over-defensive
+
+Mỗi outcome phải đánh giá:
+- state inference quality
+- policy choice quality
+- reflex timing quality
+- damage prevented score
+- missed opportunity score
+
+Phải có proposal system mới cho:
+- detector sensitivity adjustment
+- policy switching tuning
+- playbook refinement
+
+Nhưng vẫn phải có human approval cho thay đổi lớn.
+
+---
+
+# PHẦN 9 — IMPLEMENTATION PLAN FOR CURRENT REPO
+
+Neo đúng vào codebase hiện tại.
+
+Phải chỉ rõ:
+- module/file mới cần tạo
+- module hiện có cần sửa
+- điểm chèn vào SimulationCycle
+- điểm chèn vào review_positions_and_act
+- DB tables mới
+- migration
+- test strategy
+- replay additions
+- dashboard additions
+
+Đề xuất module mới tối thiểu:
+- core/brain/state_inference.py
+- core/brain/meta_policy.py
+- core/brain/change_point.py
+- core/brain/reflex.py
+- core/brain/runtime_state.py
+
+---
+
+# PHẦN 10 — ONE BIG UPGRADE CHECKLIST
+
+Kết thúc tài liệu bằng checklist triển khai P0 / P1 / P2:
+
+## P0
+- state inference
+- meta-policy
+- context-break detector
+- protective reflex
+- persist + replay
+
+## P1
+- adaptive policy evaluation
+- detector calibration
+- dashboard reasoning view
+
+## P2
+- proposal generation for policy tuning
+- approval workflow
+- portfolio-wide reflex coordination
+
+---
+
+# OUTPUT REQUIREMENTS
+
+- Viết như spec để triển khai được
+- Không viết lan man
+- Có bảng, pseudo code, state diagram
+- Mọi thứ phải trả lời được 4 câu:
+  - hệ thống biết gì
+  - hệ thống suy ra state gì
+  - hệ thống tự điều chỉnh gì
+  - hệ thống phản ứng gì khi state đổi đột ngột
+
+Mục tiêu cuối:
+Sau file này, team có thể implement một big update duy nhất để dự án tiến từ “brain tốt” sang “trader chuyên gia thích nghi”.

@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "enabled": false,
+  "require_paper_execution": true,
+  "comment": "Khi enabled=true và require_paper_execution=true: chỉ áp dụng khi Worker KHÔNG đánh Binance thật (paper). Không ghi đè profit.active.json / candidate_quality mặc định trên live.",
+  "mr_min_planned_r_default": 1.0,
+  "mr_min_planned_r_paper_bucket": 0.9,
+  "reversal_confirmation_strict_paper_experiment": false,
+  "comment_strict": "false = merge loose_reversal_overrides (paper bucket mềm hơn); true = merge strict_reversal_overrides",
+  "strict_reversal_overrides": {
+    "lower_wick_to_body_min": 1.35,
+    "recovery_close_pct_of_range_min": 0.55,
+    "volume_spike_ratio_min": 1.65,
+    "deceleration_ratio_max": 0.72
+  },
+  "loose_reversal_overrides": {
+    "lower_wick_to_body_min": 1.1,
+    "recovery_close_pct_of_range_min": 0.42,
+    "volume_spike_ratio_min": 1.25,
+    "deceleration_ratio_max": 0.85
+  }
+}

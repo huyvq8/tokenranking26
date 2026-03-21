@@ -9,14 +9,47 @@ import pandas as pd
 import streamlit as st
 from sqlalchemy import select
 
-from core.db import SessionLocal, Base, engine
+from core.db import (
+    SessionLocal,
+    Base,
+    engine,
+    ensure_brain_v4_p1_trace_columns,
+    ensure_learning_artifact_governance_columns,
+    ensure_positions_thesis_columns,
+    ensure_trades_brain_cycle_id_column,
+    ensure_trades_decision_trace_id_column,
+    ensure_trades_risk_metadata_columns,
+)
+
+try:
+    import core.brain.models  # noqa: F401
+    import core.brain.p2_models  # noqa: F401
+except ImportError:
+    pass
 from core.portfolio.models import Portfolio, Position, Trade, DailySnapshot
 from core.reporting.models import DailyReport
 from core.journal.models import JournalEntry
 from core.recommendation.engine import RecommendationEngine
 from core.reflection.engine import ReflectionEngine
 from core.analytics.metrics import compute_metrics
-from core.watchlist import get_watchlist, set_watchlist
+from core.watchlist import get_effective_execution_watchlist, get_watchlist, set_watchlist
+
+try:
+    from core.universe.config_load import universe_engine_enabled
+    from core.universe.service import read_universe_snapshot
+    from core.universe.watchlist_manager import get_manual_symbols_for_ui, save_manual_symbols_as_entries
+except Exception:
+    def universe_engine_enabled() -> bool:
+        return False
+
+    def read_universe_snapshot():
+        return None
+
+    def get_manual_symbols_for_ui():
+        return get_watchlist()
+
+    def save_manual_symbols_as_entries(_symbols, default_mode: str = "always_include") -> None:
+        pass
 try:
     from core.market_data.client import get_market_client, get_quotes_with_fallback, get_klines_1h, get_klines_5m
 except ImportError:
@@ -26,6 +59,13 @@ except ImportError:
 from core.regime.detector import derive_regime
 from core.strategies.implementations import build_strategy_set
 from core.risk.daily_r import MIN_RISK_USD_FOR_R_AGGREGATION, sum_daily_realized_r_from_trades
+from core.risk.trade_r_metrics import planned_r_multiple
+from core.risk.candidate_quality import load_candidate_quality_config
+from core.profit.volatility_guard import check_volatility_guard
+from core.profit.profit_config_resolve import load_profit_config_resolved
+from core.observability.guardrail_row import dashboard_candidate_guardrail_row, row_from_decision_event
+from core.profit.position_sizer import get_confidence_multiplier, get_regime_score
+from core.profit.strategy_weight_engine import compute_strategy_weights, get_strategy_weight
 from core.config import (
     settings,
     get_effective_enable_live_binance_futures,
@@ -38,41 +78,115 @@ from core.config import (
     save_max_consecutive_loss_stop,
     get_effective_single_strategy_mode,
     save_single_strategy_mode,
+    get_dashboard_overrides_path,
+    load_dashboard_overrides,
 )
+from core.orchestration.runtime_strategy_governance import load_runtime_strategy_governance
 from core.signals.analysis import build_entry_analysis_from_dict
+from core.observability.decision_log_tail import tail_decision_log_entries
 from core.execution import get_execution_backend
 from core.orchestration.cycle import SimulationCycle
+from core.portfolio.capital_split import normalize_bucket
+from core.discovery.mr_scout import (
+    load_mr_opportunity_config,
+    scan_mr_candidates,
+    watchlist_mr_fitness,
+)
 from datetime import date, datetime, time, timedelta, timezone
 
 Base.metadata.create_all(bind=engine)
 try:
-    from core.db import ensure_journal_tp_sl_explanation_column, ensure_positions_hedge_column, ensure_journal_setup_hedge_columns
+    from core.db import (
+        ensure_journal_tp_sl_explanation_column,
+        ensure_positions_hedge_column,
+        ensure_positions_entry_regime_column,
+        ensure_positions_capital_bucket_column,
+        ensure_positions_initial_stop_loss_column,
+        ensure_trades_capital_bucket_column,
+        ensure_journal_capital_bucket_column,
+        ensure_journal_setup_hedge_columns,
+    )
     ensure_journal_tp_sl_explanation_column()
     ensure_positions_hedge_column()
+    ensure_positions_entry_regime_column()
+    ensure_positions_capital_bucket_column()
+    ensure_positions_initial_stop_loss_column()
+    ensure_trades_capital_bucket_column()
+    ensure_journal_capital_bucket_column()
     ensure_journal_setup_hedge_columns()
+    ensure_trades_brain_cycle_id_column()
+    ensure_trades_decision_trace_id_column()
+    ensure_trades_risk_metadata_columns()
+    ensure_brain_v4_p1_trace_columns()
+    ensure_positions_thesis_columns()
+    ensure_learning_artifact_governance_columns()
 except Exception:
     pass
 
 st.set_page_config(page_title="Trading Lab Pro", layout="wide")
 st.title("Trading Lab Pro Dashboard")
 
+_runtime_snap = None
+try:
+    with SessionLocal() as _db_snap:
+        from core.runtime_effective_snapshot import compute_runtime_effective_snapshot
+
+        _runtime_snap = compute_runtime_effective_snapshot(_db_snap)
+except Exception:
+    _runtime_snap = None
+
+st.subheader("Effective runtime config (đồng bộ Worker)")
+if _runtime_snap and _runtime_snap.get("table_rows"):
+    st.dataframe(
+        pd.DataFrame(_runtime_snap["table_rows"]),
+        hide_index=True,
+        width="stretch",
+    )
+    st.caption(_runtime_snap.get("caption", ""))
+else:
+    st.caption("Không tạo được snapshot (kiểm tra DB / import `core.runtime_effective_snapshot`).")
+st.divider()
+
 # ---- Sidebar: Watchlist & Auto-refresh ----
+_universe_v9 = bool(universe_engine_enabled())
 with st.sidebar:
     st.subheader("Watchlist (token theo dõi)")
+    if _universe_v9:
+        st.caption(
+            "**Universe v9:** manual chính = `data/manual_watchlist_overrides.json`. "
+            "`storage/watchlist.txt` vẫn được mirror khi Lưu (legacy/import). "
+            "Danh sách **thực thi** = `data/universe_snapshot.json` (worker refresh ~3 phút)."
+        )
     watchlist_str = st.text_area(
         "Symbols (cách nhau bởi dấu phẩy)",
-        value=", ".join(get_watchlist()),
+        value=", ".join(get_manual_symbols_for_ui() if _universe_v9 else get_watchlist()),
         height=100,
         key="watchlist_input",
     )
     if st.button("Lưu watchlist"):
         syms = [s.strip().upper() for s in watchlist_str.replace(",", " ").split() if s.strip()]
         if syms:
+            if _universe_v9:
+                save_manual_symbols_as_entries(syms, default_mode="always_include")
             set_watchlist(syms)
-            st.success("Đã lưu. Worker sẽ dùng danh sách này.")
+            st.success("Đã lưu. Worker sẽ dùng danh sách này (v9: chờ refresh snapshot để execution đồng bộ).")
         else:
             st.warning("Nhập ít nhất 1 symbol.")
     st.caption("Ví dụ: BTC, ETH, SOL, BNB")
+    mr_cfg = load_mr_opportunity_config()
+    _single_mode_now = (get_effective_single_strategy_mode() or "").strip()
+    mr_dynamic_enabled = False
+    if _single_mode_now == "mean_reversion":
+        mr_dynamic_enabled = st.checkbox(
+            "MR-only: dùng dynamic watchlist shortlist",
+            value=bool(mr_cfg.get("dynamic_watchlist_when_mr_only", True)),
+            key="mr_dynamic_watchlist_mode",
+            disabled=_universe_v9,
+            help=(
+                "Khi bật, Dashboard sẽ dùng thêm shortlist MR từ scanner top-volume để phát hiện cơ hội phù hợp MR-only."
+                + (" **Tắt khi Universe v9:** execution chỉ từ snapshot merge." if _universe_v9 else "")
+            ),
+        )
     st.divider()
     auto_refresh = st.number_input("Tự động refresh (giây). 10 = lấy dữ liệu 10s/lần, 0 = tắt.", min_value=0, value=10, step=5)
     st.divider()
@@ -111,10 +225,11 @@ with st.sidebar:
     kill_switch_r = st.number_input(
         "Ngưỡng R (vd 3 = dừng khi lỗ -3R/ngày)",
         min_value=0.5,
-        max_value=20.0,
+        max_value=10_000.0,
         value=float(kill_switch_r_saved),
         step=0.5,
         key="kill_switch_r",
+        help="Trần trên form 10 000 R (trước đây 20 chỉ là giới hạn UI). Lưu xong Worker dùng đúng số đã lưu.",
     )
     kill_switch_unsaved = kill_switch_enable != kill_switch_saved or abs(kill_switch_r - kill_switch_r_saved) > 0.01
     if kill_switch_unsaved:
@@ -123,10 +238,30 @@ with st.sidebar:
         save_kill_switch(kill_switch_enable, kill_switch_r)
         st.success("Đã lưu. Worker sẽ dùng ngưỡng này khi đánh giá mở lệnh mới.")
         st.rerun()
-    if kill_switch_saved:
-        st.caption(f"Hiện tại: Kill switch **{'bật' if kill_switch_saved else 'tắt'}**, ngưỡng **-{kill_switch_r_saved} R/ngày**.")
+    _ov_ks = load_dashboard_overrides()
+    _ks_thr_note = (
+        "`kill_switch_r_threshold` trong file"
+        if "kill_switch_r_threshold" in _ov_ks
+        else "mặc định 3.0 (chưa có key trong file — lưu một lần để ghi vào file)"
+    )
+    st.caption(
+        f"**Đã lưu — Worker/Risk dùng đúng giá trị này:** Kill switch **{'BẬT' if kill_switch_saved else 'TẮT'}**, "
+        f"ngưỡng **-{kill_switch_r_saved} R/ngày**. Nguồn: `dashboard_overrides.json` "
+        f"(`kill_switch_enabled` {'có trong file' if 'kill_switch_enabled' in _ov_ks else 'thiếu → mặc định tắt'}; {_ks_thr_note})."
+    )
+    if (not kill_switch_saved) and float(kill_switch_r_saved) > 0:
+        st.warning(
+            "Ngưỡng R đã cấu hình nhưng kill switch đang **TẮT** — Worker **không** chặn mở lệnh theo daily R cho đến khi bật."
+        )
+        if st.button("Bật Kill switch ngay", key="enable_kill_switch_now"):
+            save_kill_switch(True, float(kill_switch_r_saved))
+            st.success("Đã bật Kill switch theo threshold hiện tại.")
+            st.rerun()
+    if float(kill_switch_r_saved) > 20:
+        st.warning("Ngưỡng kill switch đang quá cao so với tài khoản ~1000 USDT. Khuyến nghị 2R-4R.")
     # Trạng thái: đang lỗ bao nhiêu R, còn bao nhiêu đến giới hạn chặn
     daily_r = 0.0
+    daily_close_pnl_usd = 0.0
     try:
         with SessionLocal() as _db:
             portfolio = _db.scalar(select(Portfolio).where(Portfolio.name == "Paper Portfolio"))
@@ -140,26 +275,62 @@ with st.sidebar:
                     Trade.created_at < today_end,
                 )))
                 daily_r = sum_daily_realized_r_from_trades(closed_today)
+                daily_close_pnl_usd = round(sum(float(t.pnl_usd or 0) for t in closed_today), 2)
     except Exception:
-        pass
+        daily_r = 0.0
+        daily_close_pnl_usd = 0.0
     threshold = float(kill_switch_r_saved)
     limit_r = -threshold
     # Số R lỗ thêm (dương) thì chạm ngưỡng chặn
     remaining_to_limit = abs(limit_r - daily_r) if daily_r > limit_r else 0.0
     st.markdown("**Trạng thái hôm nay:**")
-    st.metric(
-        "Tổng R đã thực hiện (lệnh đóng)",
-        f"{daily_r:+.2f} R",
-        help=f"R = PnL / risk mỗi lệnh. **Dương (+R) = lãi**, **Âm (-R) = lỗ**. Chỉ tính lệnh có risk ≥ {MIN_RISK_USD_FOR_R_AGGREGATION} USD (cùng công thức Kill switch / Worker).",
-    )
+    c_r, c_usd = st.columns(2)
+    with c_r:
+        st.metric(
+            "Tổng R đã thực hiện (lệnh đóng)",
+            f"{daily_r:+.2f} R",
+            help=(
+                "Cộng dồn **PnL USD ÷ risk USD** từng lệnh **đóng hết** (action=close) trong ngày theo calendar server. "
+                f"Risk trên lệnh đóng dùng **SL ban đầu** (`initial_stop_loss`) nếu có — tránh R phình khi đã trailing SL về sát giá. "
+                f"Bỏ qua lệnh có risk < {MIN_RISK_USD_FOR_R_AGGREGATION} USD."
+            ),
+        )
+    with c_usd:
+        st.metric(
+            "Tổng PnL đã chốt hôm nay (USD)",
+            f"{daily_close_pnl_usd:+,.2f} USD",
+            help="Cộng `pnl_usd` của các lệnh đóng hết trong ngày — đây mới là ‘lỗ/lãi bao nhiêu tiền’ đã chốt.",
+        )
     if abs(daily_r) > 100:
-        st.caption("⚠️ Giá trị R rất lớn — có thể do vài lệnh có risk_usd quá nhỏ trong DB. Nên kiểm tra dữ liệu lệnh đóng.")
+        st.caption("⚠️ Giá trị R rất lớn — có thể do vài lệnh có risk_usd quá nhỏ trong DB hoặc dữ liệu cũ trước khi có initial_stop_loss. Nên kiểm tra bảng trades đóng.")
     if kill_switch_saved and threshold > 0:
         if daily_r <= limit_r:
             st.warning(f"Đã chạm ngưỡng chặn (**{daily_r:+.2f} R** ≤ **{limit_r:.1f} R**). Worker **sẽ không mở lệnh mới** đến hết ngày.")
         else:
             st.info(f"Còn **{remaining_to_limit:.2f} R** nữa là đến ngưỡng chặn (**{limit_r:.1f} R**). Lỗ thêm {remaining_to_limit:.2f} R thì bị chặn.")
     st.caption("v5: Giảm rủi ro — dừng mở lệnh khi lỗ trong ngày đạt -R.")
+    with st.expander("Cấu hình runtime hiệu lực (Worker đọc cùng nguồn)", expanded=False):
+        _ov = get_dashboard_overrides_path()
+        _ov_mtime = ""
+        try:
+            if _ov.exists():
+                _ov_mtime = datetime.fromtimestamp(_ov.stat().st_mtime, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%SZ")
+        except OSError:
+            pass
+        st.json({
+            "dashboard_overrides_file": str(_ov),
+            "dashboard_overrides_mtime_utc": _ov_mtime or None,
+            "kill_switch_enabled": get_effective_kill_switch_enabled(),
+            "kill_switch_r_threshold": get_effective_kill_switch_r_threshold(),
+            "single_strategy_mode": get_effective_single_strategy_mode() or None,
+            "enable_live_binance_futures": get_effective_enable_live_binance_futures(),
+            "binance_futures_testnet": get_effective_binance_futures_testnet(),
+            "strategy_runtime_governance": load_runtime_strategy_governance(),
+        })
+        st.caption(
+            "Kill switch / single_strategy / Binance: `dashboard_overrides.json`. "
+            "Strategy governance: `config/strategy_runtime_governance.v1.json` (Worker reload mỗi cycle)."
+        )
     st.divider()
     st.subheader("Consecutive loss stop (v5)")
     consec_saved = get_effective_max_consecutive_loss_stop()
@@ -228,7 +399,12 @@ with st.sidebar:
         except Exception:
             _open_count = 0
             _daily_pnl = 0.0
-        st.markdown(f"| Lệnh đang mở / Slot tối đa | {_open_count} / {settings.max_concurrent_trades} |")
+        _mc_eff = (
+            int(_runtime_snap["max_concurrent_trades_effective"])
+            if _runtime_snap and _runtime_snap.get("max_concurrent_trades_effective") is not None
+            else int(settings.max_concurrent_trades)
+        )
+        st.markdown(f"| Lệnh đang mở / Slot tối đa (hiệu lực) | {_open_count} / {_mc_eff} |")
         st.markdown(f"| Lỗ đã chốt trong ngày (USD) | {_daily_pnl:,.2f} |")
         st.caption("Worker tạo lệnh khi: Backend = Binance, còn slot, chưa vượt giới hạn lỗ ngày, có tín hiệu; cùng symbol chỉ vào thêm nếu MAX_POSITIONS_PER_SYMBOL≥2 và giá còn trong vùng đẹp.")
     leverage = max(1, min(125, getattr(settings, "binance_futures_leverage", 20)))
@@ -237,7 +413,14 @@ with st.sidebar:
     st.caption(f"**Trailing Stop:** {'Bật' if use_ts else 'Tắt'} (BINANCE_USE_TRAILING_STOP, BINANCE_TRAILING_CALLBACK_PCT, BINANCE_TRAILING_ONLY_MOMENTUM trong .env). Khi bật + regime high_momentum → dùng Trailing thay TP cố định.")
     st.divider()
     st.subheader("Giới hạn lệnh / Giới hạn thua")
-    st.markdown(f"**Số lệnh tối đa:** {settings.max_concurrent_trades}")
+    _mc_side = (
+        int(_runtime_snap["max_concurrent_trades_effective"])
+        if _runtime_snap and _runtime_snap.get("max_concurrent_trades_effective") is not None
+        else int(settings.max_concurrent_trades)
+    )
+    st.markdown(
+        f"**Số lệnh tối đa:** .env = {settings.max_concurrent_trades} — **hiệu lực (min với bot_edge)** = {_mc_side}"
+    )
     max_per_sym = getattr(settings, "max_positions_per_symbol", 1)
     st.markdown(f"**Số lệnh tối đa / 1 symbol:** {max_per_sym}" + (" (có thể vào thêm khi giá còn trong vùng đẹp)" if max_per_sym >= 2 else " (không vào thêm cùng symbol)"))
     st.markdown(f"**Giới hạn lỗ trong ngày:** {settings.max_daily_loss_pct*100:.0f}% (≈ {settings.default_capital_usd * settings.max_daily_loss_pct:.0f} USD)")
@@ -268,16 +451,125 @@ Dashboard không cho sửa trực tiếp để tránh nhầm lẫn; mọi thay �
         """)
 
 # ---- Fetch current prices for watchlist (unrealized PnL & signals) ----
-watchlist = get_watchlist()
+watchlist_ctx = get_effective_execution_watchlist()
+watchlist = list(watchlist_ctx.get("manual_watchlist") or [])
+mr_dynamic_symbols = list(watchlist_ctx.get("dynamic_shortlist") or [])
+active_watchlist = list(watchlist_ctx.get("effective_watchlist") or watchlist)
+if _universe_v9:
+    with st.expander("Universe Engine (v9) — snapshot thực thi", expanded=False):
+        snap = read_universe_snapshot()
+        if watchlist_ctx.get("universe_snapshot_stale"):
+            st.warning(
+                f"Snapshot **cũ** (~{watchlist_ctx.get('universe_snapshot_age_seconds')}s). "
+                "Kiểm tra worker hoặc tăng tần suất refresh."
+            )
+        if watchlist_ctx.get("universe_degraded"):
+            st.warning(
+                "Snapshot **degraded** — có thể đang fallback manual. "
+                f"Lý do: `{watchlist_ctx.get('universe_degraded_reasons')}`"
+            )
+        if snap:
+            st.caption(
+                f"Cập nhật unix: `{snap.get('updated_at_unix')}` | degraded: `{snap.get('degraded')}` | "
+                f"schema v{snap.get('version', 1)}"
+            )
+            summ = snap.get("universe_summary") or {}
+            if summ:
+                st.markdown("**Universe summary**")
+                st.info(
+                    f"**Strategy scope:** `{summ.get('runtime_strategy_scope_mode', '—')}` — "
+                    f"single_mode_active={summ.get('single_strategy_mode_active')} | "
+                    f"strategies_evaluated={summ.get('strategies_evaluated_count', '—')} | "
+                    f"passing_any_strategy={summ.get('dynamic_candidates_passing_any_strategy_n', '—')} | "
+                    f"filtered_by_scope (deep scan, không đạt ngưỡng strategy đang chấm)="
+                    f"{summ.get('dynamic_candidates_filtered_by_scope_count', '—')}"
+                )
+                c1, c2, c3, c4 = st.columns(4)
+                c1.metric("PERP (exchangeInfo)", summ.get("perpetual_symbols_count", "—"))
+                c2.metric("Eligible vol", summ.get("eligible_liquidity_count", "—"))
+                c3.metric("Deep 1h scanned", summ.get("scored_symbols_n", "—"))
+                c4.metric("Rate degrade lvl", summ.get("degrade_level", "—"))
+                st.caption(
+                    f"pre_rank_pool={summ.get('pre_rank_pool_size')} | klines_ok={summ.get('klines_fetched')} | "
+                    f"kline_fail_frac={summ.get('kline_fail_fraction')}"
+                )
+            ht = snap.get("http_telemetry") or {}
+            if ht:
+                st.markdown("**HTTP telemetry (Binance)**")
+                st.json(ht)
+            ssl = snap.get("strategy_shortlists") or {}
+            if ssl and any(ssl.values()):
+                st.markdown("**Dynamic shortlist theo strategy**")
+                ss_cols = st.columns(min(4, max(1, len([k for k, v in ssl.items() if v]))))
+                idx = 0
+                for strat, syms in ssl.items():
+                    if not syms:
+                        continue
+                    with ss_cols[idx % len(ss_cols)]:
+                        st.caption(strat)
+                        st.write(", ".join(syms[:12]) + ("…" if len(syms) > 12 else ""))
+                    idx += 1
+            st.markdown("**Execution (final)**")
+            st.dataframe(
+                pd.DataFrame(snap.get("execution_details") or []),
+                hide_index=True,
+                width="stretch",
+            )
+            st.caption("execution_symbols (worker cycle): " + ", ".join(snap.get("execution_symbols") or []))
+            exc = snap.get("excluded_samples") or []
+            if exc:
+                with st.expander("Excluded / skip samples", expanded=False):
+                    st.dataframe(pd.DataFrame(exc), hide_index=True, width="stretch")
+            rb = snap.get("rate_budget") or {}
+            if rb:
+                st.caption(f"rate_budget: `{rb}`")
+            st.caption("Chế độ ghim từng symbol: sửa `data/manual_watchlist_overrides.json` (`always_include` / `prefer_include` / `normal`).")
+            try:
+                from core.universe.acceptance_metrics import rollup_acceptance_window
+
+                st.markdown("**Acceptance KPI (JSONL rollup)**")
+                a24 = rollup_acceptance_window(hours=24)
+                a7 = rollup_acceptance_window(hours=168)
+                ca, cb = st.columns(2)
+                with ca:
+                    st.caption("24h")
+                    st.json(a24)
+                with cb:
+                    st.caption("7d")
+                    st.json(a7)
+                st.caption("Nguồn: `data/universe_acceptance_events.jsonl` (worker ghi mỗi cycle + mỗi universe refresh).")
+            except Exception:
+                st.caption("Không đọc được acceptance rollup.")
+        else:
+            st.warning("Chưa có `data/universe_snapshot.json` — khởi động worker hoặc chờ job refresh.")
+_runtime_single_strategy = (get_effective_single_strategy_mode() or "").strip()
 quotes_now = {}
-signals_now = []
+signals_now = []  # Ứng viên strategy (mỗi dòng = 1 strategy fire; giống bước evaluate đầu của Worker)
 system_insights = []  # Mô tả "hệ thống đang nghĩ gì" cho từng symbol
 try:
-    quotes_now = get_quotes_with_fallback(watchlist)
+    quotes_now = get_quotes_with_fallback(active_watchlist)
     _price_src = (getattr(settings, "price_source", "cmc") or "cmc").strip().lower()
     _src_label = "Binance (Spot + Futures)" if _price_src == "binance" else "CoinMarketCap"
     st.sidebar.caption(f"Nguồn giá: **{_src_label}**. Muốn SIREN từ Binance Futures → đặt PRICE_SOURCE=binance trong .env")
     strategies = build_strategy_set()
+    if _runtime_single_strategy:
+        strategies = [s for s in strategies if getattr(s, "name", "") == _runtime_single_strategy]
+    _cand_cfg = load_candidate_quality_config()
+    _min_r = float(_cand_cfg.get("min_candidate_r_multiple", 0.8) or 0.8)
+    _profit_cfg = load_profit_config_resolved()
+    _sw_cfg = (_profit_cfg.get("strategy_weight") or {})
+    try:
+        with SessionLocal() as _wdb:
+            _strategy_weights = compute_strategy_weights(
+                _wdb,
+                portfolio_id=(portfolios[0].id if portfolios else None),
+                lookback_days=int(_sw_cfg.get("lookback_days", 30)),
+                min_sample=int(_sw_cfg.get("min_sample", 5)),
+                weight_min=float(_sw_cfg.get("weight_min", 0.25)),
+                weight_max=float(_sw_cfg.get("weight_max", 1.5)),
+            )
+    except Exception:
+        _strategy_weights = {}
     for symbol, q in quotes_now.items():
         chg, vol = q.percent_change_24h, q.volume_24h
         regime = derive_regime(chg, vol)
@@ -290,24 +582,93 @@ try:
             regime_reason = f"change_24h={chg:.1f}%, volume={vol/1e6:.1f}M → balanced (không đủ điều kiện high_momentum/risk_off)"
         strategy_reasons = []
         first_signal_for_symbol = None
+        klines_1h_full: list = []
+        try:
+            klines_1h_full = list(get_klines_1h(symbol, 25) or [])
+        except Exception:
+            klines_1h_full = []
+        klb = len(klines_1h_full)
+        klines_for_eval = klines_1h_full if klb else None
         for strat in strategies:
-            sig = strat.evaluate(symbol, q.price, chg, vol, regime)
+            sig = strat.evaluate(symbol, q.price, chg, vol, regime, klines_1h=klines_for_eval)
             if sig:
-                strategy_reasons.append(f"**{strat.name}**: CÓ TÍN HIỆU — {sig.rationale}")
+                strategy_reasons.append(f"**{strat.name}**: CÓ ỨNG VIÊN (strategy) — {sig.rationale}")
                 if first_signal_for_symbol is None:
                     first_signal_for_symbol = sig
-                    signals_now.append({
-                        "symbol": symbol,
-                        "regime": regime,
-                        "strategy": sig.strategy_name,
-                        "side": sig.side,
-                        "entry": sig.entry_price,
-                        "entry_price": sig.entry_price,
-                        "stop_loss": sig.stop_loss,
-                        "take_profit": sig.take_profit,
-                        "rationale": sig.rationale[:80] + "..." if len(sig.rationale) > 80 else sig.rationale,
-                        "confidence": sig.confidence,
-                    })
+                _pr = planned_r_multiple(sig)
+                _vol_diag = check_volatility_guard(symbol, q, klines_1h_full, config=_profit_cfg)
+                _conf_mult = get_confidence_multiplier(float(sig.confidence or 0), _profit_cfg)
+                _reg_mult = get_regime_score(regime, _profit_cfg)
+                _sw = get_strategy_weight(_strategy_weights, sig.strategy_name)
+                _single_mode = _runtime_single_strategy
+                _single_block = bool(_single_mode and sig.strategy_name != _single_mode)
+                _blocked_policy = bool(
+                    (_conf_mult <= 0.75 and float(sig.confidence or 0) < 0.6)
+                    or (_reg_mult <= 0.5)
+                    or (_sw <= 0.6)
+                    or _single_block
+                )
+                _blocked_exchange_min = bool(
+                    sig.entry_price
+                    and abs(float(sig.entry_price) - float(sig.stop_loss or sig.entry_price)) > 0
+                    and (
+                        30.0
+                        * 0.01
+                        / max(abs(float(sig.entry_price) - float(sig.stop_loss or sig.entry_price)), 1e-9)
+                        * float(sig.entry_price)
+                        < 25.0
+                    )
+                )
+                _exec_ok = (_pr is not None and _pr >= _min_r) and not _blocked_policy and not _blocked_exchange_min
+                _eq_preview = float(getattr(settings, "default_capital_usd", 1000) or 1000)
+                try:
+                    _gr = dashboard_candidate_guardrail_row(
+                        sig=sig,
+                        regime=regime,
+                        klines_1h=klines_1h_full,
+                        guard_cfg=(_profit_cfg.get("entry_guardrails") or {}),
+                        equity_usd=_eq_preview,
+                    )
+                except Exception:
+                    _gr = {}
+                signals_now.append({
+                    "symbol": symbol,
+                    "regime": regime,
+                    "strategy": sig.strategy_name,
+                    "side": sig.side,
+                    "entry": sig.entry_price,
+                    "entry_price": sig.entry_price,
+                    "stop_loss": sig.stop_loss,
+                    "take_profit": sig.take_profit,
+                    "rationale": sig.rationale[:80] + "..." if len(sig.rationale) > 80 else sig.rationale,
+                    "confidence": sig.confidence,
+                    "planned_r_multiple": round(float(_pr), 4) if _pr is not None else None,
+                    "min_candidate_r_multiple": _min_r,
+                    "executable_after_sizing": _exec_ok,
+                    "blocked_by_policy": _blocked_policy,
+                    "blocked_by_volatility": bool(
+                        (not _vol_diag.allow_trade)
+                        or _vol_diag.reduce_size_pct >= 0.5
+                    ),
+                    "volatility_allow_trade": bool(_vol_diag.allow_trade),
+                    "volatility_reduce_size_pct": float(_vol_diag.reduce_size_pct),
+                    "volatility_reason": _vol_diag.block_reason,
+                    "confidence_multiplier": round(float(_conf_mult), 4),
+                    "regime_multiplier": round(float(_reg_mult), 4),
+                    "strategy_weight": round(float(_sw), 4),
+                    "single_strategy_block": _single_block,
+                    "blocked_by_exchange_min": _blocked_exchange_min,
+                    "pipeline_stage": "strategy_candidate",
+                    "klines_1h_bars": klb,
+                    "levels_from_structure": bool(getattr(sig, "levels_from_structure", False)),
+                    "stop_distance_pct": _gr.get("stop_distance_pct_after_floor") or _gr.get("stop_distance_pct"),
+                    "final_notional_pct_of_equity": _gr.get("final_notional_pct_preview"),
+                    "risk_efficiency_ratio": _gr.get("risk_efficiency_ratio_preview"),
+                    "stop_floor_applied": _gr.get("stop_floor_applied"),
+                    "notional_cap_applied": _gr.get("notional_cap_would_apply") or "no",
+                    "mr_reversal_confirmation": _gr.get("mr_reversal_confirmation"),
+                    "rejection_stage": _gr.get("rejection_stage"),
+                })
             else:
                 if strat.name == "trend_following":
                     r = "CÓ" if (regime == "high_momentum" and chg > 3) else f"KHÔNG (regime={regime}, change_24h={chg:.1f})"
@@ -346,11 +707,15 @@ try:
                 trend_development = "Xu hướng giảm; có thể bounce hoặc giảm tiếp."
             else:
                 trend_development = "Cân bằng; chờ breakout hoặc mean reversion."
-        # Dấu hiệu tiếp theo để vào lệnh
+        # Dấu hiệu tiếp theo (chỉ = ứng viên strategy — Worker còn context gates + risk + scale-in)
         if first_signal_for_symbol:
             sig = first_signal_for_symbol
             zone = sig.entry_price * 0.005
-            entry_signals = f"Vào {sig.side.upper()} tại vùng {sig.entry_price - zone:.4f}–{sig.entry_price + zone:.4f} (chiến lược {sig.strategy_name}). SL={sig.stop_loss:.4f}, TP={sig.take_profit:.4f}. {sig.rationale[:60]}..."
+            entry_signals = (
+                f"**Ứng viên** {sig.side.upper()} (chưa qua pipeline Worker): vùng {sig.entry_price - zone:.4f}–{sig.entry_price + zone:.4f} "
+                f"({sig.strategy_name}). SL={sig.stop_loss:.4f}, TP={sig.take_profit:.4f}. "
+                f"Nến 1h dùng evaluate: **{klb}** bar. {sig.rationale[:55]}..."
+            )
         else:
             first_no = next((r for r in strategy_reasons if "KHÔNG" in r), "")
             entry_signals = "Chưa đủ điều kiện. " + (first_no.replace("**", "").replace("**:", ": ") if first_no else "Chờ regime/giá phù hợp.")
@@ -371,8 +736,8 @@ except Exception as e:
     st.sidebar.warning(f"Không lấy được giá: {e}")
 
 # Symbol trong watchlist nhưng không có giá (vd. SIREN không có cặp trên Binance → cần CMC key để fallback)
-if watchlist:
-    _missing = [s for s in watchlist if s and s not in quotes_now]
+if active_watchlist:
+    _missing = [s for s in active_watchlist if s and s not in quotes_now]
     if _missing and quotes_now:
         st.sidebar.caption(f"Chưa có giá: {', '.join(_missing)}. Nếu dùng Binance, thử thêm CMC_API_KEY trong .env để lấy từ CMC.")
 
@@ -470,8 +835,9 @@ with SessionLocal() as db:
     # ---- Sự thông minh của hệ thống ----
     st.subheader("Sự thông minh của hệ thống")
     st.caption(
-        "Trạng thái từng token, đường giá, xu hướng & tỷ lệ phát triển hình thái, dấu hiệu vào lệnh. "
-        "Phần này dùng **rule-based** (regime + chiến lược). **Phân tích tình huống (AI)** chạy tự động mỗi 15 phút (Worker) cho symbol có vị thế; kết quả gửi Telegram. Thao tác thủ công nằm trong **Thao tác thủ công (nâng cao)**."
+        "Regime + **ứng viên strategy** (evaluate + klines 1h). "
+        "Mục **Luồng quyết định** bên dưới đối chiếu với Worker (blocked + decision_log). "
+        "AI tình huống: Worker mỗi 15 phút cho symbol có vị thế."
     )
     for ins in system_insights:
         with st.expander(f"**{ins['symbol']}** — giá {ins['price']:.4f} | 24h {ins['change_24h']:+.1f}% | {ins['regime']} | {ins.get('price_state', '')}", expanded=False):
@@ -482,21 +848,519 @@ with SessionLocal() as db:
                 st.markdown(f"- Nến 1h: {ins['candle_state']}")
             st.markdown("**Xu hướng & tỷ lệ phát triển hình thái**")
             st.markdown(ins.get("trend_development", "—"))
-            st.markdown("**Dấu hiệu tiếp theo để vào lệnh**")
+            st.markdown("**Ứng viên (chưa qua risk/gates Worker)**")
             st.markdown(ins.get("entry_signals", "—"))
             st.markdown("**Từng chiến lược:**")
             for line in ins["strategy_reasons"]:
                 st.markdown("- " + line)
-    if signals_now:
-        st.success(f"Hệ thống đang phát hiện {len(signals_now)} tín hiệu vào lệnh. Xem bảng 'Tín hiệu / Điểm vào lệnh' bên dưới.")
+    wl_set = {s.strip().upper() for s in active_watchlist if s.strip()}
+    blocked_watchlist = []
+    try:
+        from core.rejected_signals_log import get_rejected_signals
+
+        for row in get_rejected_signals(limit=80):
+            sym = (row.get("symbol") or "").strip().upper()
+            if sym and sym in wl_set:
+                blocked_watchlist.append(row)
+    except Exception:
+        pass
+    recent_worker = []
+    try:
+        recent_worker = tail_decision_log_entries(
+            limit=80,
+            symbols=wl_set if wl_set else None,
+            events={"entry_rejected", "entry_opened", "cycle_execution_summary"},
+            always_include_events={"cycle_execution_summary"},
+        )
+    except Exception:
+        recent_worker = []
+    recent_cycle_summaries = [r for r in recent_worker if r.get("event") == "cycle_execution_summary"]
+    recent_entry_events = [r for r in recent_worker if r.get("event") in ("entry_rejected", "entry_opened")]
+
+    st.subheader("Luồng quyết định: Dashboard vs Worker")
+    st.caption(
+        "**Dashboard** = bước `strategy.evaluate` + cùng nguồn klines 1h (25 bar) như Worker — **chưa** gồm combo, entry context gates, entry timing, volatility guard, risk sizing, scale-in. "
+        "**Worker** mới quyết định mở lệnh thật. Số dòng ứng viên ở đây **không** bằng số lệnh có thể vào."
+    )
+    c_a, c_b, c_c = st.columns(3)
+    _scope_lbl = _runtime_single_strategy or "(tất cả strategy)"
+    with c_a:
+        st.metric(
+            "Ứng viên (Dashboard, scope runtime)",
+            len(signals_now),
+            help=f"Chỉ strategy trong scope Worker hiện tại: **{_scope_lbl}**. Mỗi dòng = 1 (symbol, strategy) fire.",
+        )
+    with c_b:
+        st.metric(
+            "Worker: entry_rejected (effective watchlist)",
+            sum(1 for r in recent_entry_events if r.get("event") == "entry_rejected"),
+            help="Lọc theo **active/effective watchlist** (manual + MR shortlist khi bật).",
+        )
+    with c_c:
+        st.metric(
+            "Worker: entry_opened (effective watchlist)",
+            sum(1 for r in recent_entry_events if r.get("event") == "entry_opened"),
+            help="Lọc theo **active/effective watchlist** (manual + MR shortlist khi bật).",
+        )
+    if blocked_watchlist:
+        with st.expander("Tín hiệu bị Worker từ chối (blocked_signals.json, watchlist)", expanded=False):
+            st.caption("Gồm risk reject (vd. volatility_guard) và **scale-in từ chối** (`SCALE_IN_REJECTED`) từ Worker.")
+            st.dataframe(pd.DataFrame(blocked_watchlist), width="stretch")
     else:
-        st.info("Hiện tại không có tín hiệu nào thỏa điều kiện vào lệnh (regime + strategy). Hệ thống chỉ vào khi điều kiện rõ ràng.")
+        st.caption("Chưa có mục blocked_signals.json cho symbol watchlist (hoặc file trống).")
+    if recent_cycle_summaries:
+        with st.expander("Worker: cycle_execution_summary (mỗi cycle — universe + MR shortlist + ứng viên)", expanded=True):
+            st.caption(
+                "Một dòng mỗi lần Worker chạy cycle: `effective_execution_symbols`, `evaluated_candidate_symbols`, "
+                "`signals_fired_symbols`, `opened_symbols`, v.v. Không phụ thuộc symbol filter watchlist."
+            )
+            for r in recent_cycle_summaries[-8:]:
+                st.json(r.get("payload") or {})
+    _SIZING_DETAIL_CODES = frozenset(
+        {
+            "BELOW_EXCHANGE_MIN_NOTIONAL",
+            "BELOW_MIN_QTY",
+            "ZERO_AFTER_STEP_ROUNDING",
+            "BELOW_INTERNAL_MIN_TRADE_USD",
+            "REDUCED_TOO_MUCH_BY_POLICY",
+            "SIZING_CLASSIFY_UNEXPECTED_GE_MIN",
+            "SIZE_TOO_SMALL_POST_SIZING",
+        }
+    )
+    if recent_entry_events:
+        wr = []
+        for r in recent_entry_events:
+            pl = r.get("payload") if isinstance(r.get("payload"), dict) else {}
+            detail = ""
+            if (r.get("reason_code") or "").strip() == "BOT_EDGE_MIN_SCORE" and pl:
+                detail = (
+                    f"Rejected by bot-edge gate: score {pl.get('effective_signal_score')} "
+                    f"vs required {pl.get('bot_edge_min_required')} ({pl.get('bot_edge_mode')})"
+                )
+            elif (r.get("reason_code") or "").strip() in {
+                "MAX_CONCURRENT_TRADES_BUCKET",
+                "MAX_CONCURRENT_TRADES",
+            }:
+                detail = "Risk reject: maximum concurrent trades reached for current bucket/scope."
+            elif (r.get("reason_code") or "").strip() == "STOP_DISTANCE_TOO_TIGHT" and pl:
+                detail = (
+                    f"Stop floor: old_pct={pl.get('stop_distance_pct_old')} new_pct={pl.get('stop_distance_pct_new')} "
+                    f"| planned_R old/new={pl.get('planned_r_old')}/{pl.get('planned_r_new')} "
+                    f"| stage={pl.get('blocking_stage')}"
+                )
+            elif (r.get("reason_code") or "").strip() == "MR_NO_REVERSAL_CONFIRMATION" and pl:
+                rd = pl.get("reversal_diagnostics") if isinstance(pl.get("reversal_diagnostics"), dict) else {}
+                detail = (
+                    f"MR reversal not confirmed: wick={rd.get('lower_wick_to_body')} "
+                    f"recovery={rd.get('recovery_close_pct_of_range')} vol_spike={rd.get('volume_spike_ratio')} "
+                    f"deceleration={rd.get('deceleration_ok')}"
+                )
+            elif (r.get("reason_code") or "").strip() == "NOTIONAL_CAPPED_BY_POLICY" and pl:
+                nc = pl.get("notional_cap") if isinstance(pl.get("notional_cap"), dict) else {}
+                detail = (
+                    f"Notional capped: old={nc.get('old_size_usd')} cap={nc.get('cap_usd')} "
+                    f"final={pl.get('final_size_usd')} min={pl.get('effective_min_trade_usd')}"
+                )
+            elif (r.get("reason_code") or "").strip() in _SIZING_DETAIL_CODES and pl:
+                sizing_trace_payload = pl.get("sizing_trace") if isinstance(pl.get("sizing_trace"), dict) else {}
+                sr = (
+                    sizing_trace_payload.get("sizing_reject_classification")
+                    if isinstance(sizing_trace_payload.get("sizing_reject_classification"), dict)
+                    else {}
+                )
+                ex = (
+                    sizing_trace_payload.get("exchange_qty_preview")
+                    if isinstance(sizing_trace_payload.get("exchange_qty_preview"), dict)
+                    else {}
+                )
+                diag = (
+                    sizing_trace_payload.get("sizing_stage_diagnostics")
+                    if isinstance(sizing_trace_payload.get("sizing_stage_diagnostics"), dict)
+                    else {}
+                )
+                req = sr.get("required_min_usd")
+                fin = sr.get("final_size_usd")
+                stage = sr.get("blocking_stage") or ""
+                if req is None and fin is None:
+                    fin = sizing_trace_payload.get("post_all_modifiers_usd")
+                detail = (
+                    f"Sizing: final {fin} USD vs required min {req} USD | blocking_stage={stage}"
+                    f" | ex min_notional={ex.get('exchange_min_notional')} min_qty={ex.get('min_qty')} "
+                    f"step={ex.get('step_size')} rounded_qty={ex.get('rounded_qty')}"
+                )
+                if diag:
+                    detail += (
+                        f" | stages: base={diag.get('base_size_usd')} vol={diag.get('after_volatility_size_usd')} "
+                        f"conf={diag.get('after_confidence_size_usd')} regime={diag.get('after_regime_size_usd')} "
+                        f"dyn={diag.get('after_dynamic_sizing_usd')} policy={diag.get('after_policy_size_usd')}"
+                    )
+            _grow = row_from_decision_event(r)
+            _grow["detail"] = detail
+            wr.append(_grow)
+        with st.expander("Worker: decision_log — entry_opened / entry_rejected (effective watchlist)", expanded=True):
+            st.caption(
+                "`BOT_EDGE_MIN_SCORE`: ngưỡng theo **mode** + **strategy** (`config/bot_edge_modes.v1.json` → `bot_edge_min_by_mode`). "
+                "Post-sizing rejects (`BELOW_*`, `REDUCED_TOO_MUCH_BY_POLICY`, …): **detail** = final vs min, blocking_stage, exchange lot, stage USD."
+            )
+            st.dataframe(pd.DataFrame(wr), width="stretch")
+    elif not recent_cycle_summaries:
+        st.caption("Không đọc được decision_log hoặc chưa có dòng cho effective watchlist / cycle summary.")
+    try:
+        from core.observability.guardrail_metrics import compute_guardrail_metrics
+
+        _gmet = compute_guardrail_metrics(
+            db_session=db,
+            portfolio_id=(portfolios[0].id if portfolios else None),
+        )
+        with st.expander("Guardrail effectiveness (24h / 7d) + MR report", expanded=False):
+            st.caption(
+                "Đếm từ `decision_log.jsonl` trong cửa sổ thời gian; fast stopout (DB) là proxy SL nhanh sau mở lệnh."
+            )
+            st.json(_gmet)
+    except Exception as _gme:
+        st.caption(f"Guardrail metrics: {_gme}")
+    try:
+        from core.observability.reject_summary import build_entry_reject_summary
+
+        rsum = build_entry_reject_summary(limit=500, symbols=wl_set if wl_set else None)
+        with st.expander("Phân loại entry_rejected (good / policy / sizing / noise dedupe)", expanded=False):
+            st.caption(
+                "**noise_reject_repeated** = số lần đã chặn ghi log trùng (theo `config/reject_log_dedupe.v1.json`). "
+                "Gate CONTEXT_GATE_*, ENTRY_LOW_VOLUME_SPIKE, SCALE_IN_REJECTED giữ nguyên hành vi; chỉ giảm spam trong `decision_log.jsonl`."
+            )
+            st.json({"by_bucket": rsum.get("by_bucket"), "dedupe_suppressed_total": rsum.get("dedupe_suppressed_total")})
+            if rsum.get("recent"):
+                rr = []
+                for r in rsum["recent"]:
+                    rr.append(
+                        {
+                            "ts": r.get("ts"),
+                            "symbol": r.get("symbol"),
+                            "strategy": r.get("strategy_name"),
+                            "reason_code": r.get("reason_code"),
+                            "reject_bucket": r.get("reject_bucket"),
+                        }
+                    )
+                st.dataframe(pd.DataFrame(rr), width="stretch")
+    except Exception as _rs_e:
+        st.caption(f"Reject summary: {_rs_e}")
+
+    st.subheader("MR filter — decision-grade analytics")
+    try:
+        from core.observability.mr_entry_analytics import (
+            forward_replay_summary,
+            iter_mr_reject_rows,
+            near_miss_table,
+            summarize_mr_rejects,
+        )
+        from core.observability.mr_decision_scorecard import build_mr_decision_scorecard, near_miss_regime_breakdown
+        from core.analytics.mr_profit_audit import mr_closed_trades_audit
+        from core.market_data.client import get_klines_1h, get_quotes_with_fallback
+        from core.risk.mr_experiment_config import experiment_applies_for_cycle, load_mr_experiments_config
+        from core.risk.mr_experiment_governance import build_mr_experiment_governance
+        from core.risk.candidate_quality import load_candidate_quality_config
+
+        _mr_rows = iter_mr_reject_rows()
+        _mr_sum = summarize_mr_rejects(_mr_rows)
+        _nm_syms = {
+            str(r.get("symbol") or "").strip().upper()
+            for r in _mr_rows[-500:]
+            if str(r.get("symbol") or "").strip()
+        }
+        _nm_quotes: dict[str, float] = {}
+        if _nm_syms:
+            try:
+                _nq = get_quotes_with_fallback(list(_nm_syms)[:80])
+                _nm_quotes = {k.upper(): float(v.percent_change_24h) for k, v in _nq.items()}
+            except Exception:
+                _nm_quotes = {}
+        _nm_tbl = near_miss_table(_mr_rows, max_rows=250, quotes_change_24h=_nm_quotes or None)
+
+        _live_bin = get_effective_enable_live_binance_futures() and bool(
+            (getattr(settings, "binance_api_key", None) or "").strip()
+            and (getattr(settings, "binance_api_secret", None) or "").strip()
+        )
+        _mr_exp_on = experiment_applies_for_cycle(is_live_binance_execution=_live_bin)
+        _mr_exp_raw = load_mr_experiments_config()
+        _cq = load_candidate_quality_config()
+        _base_mr = (_cq.get("min_candidate_r_multiple_by_strategy") or {}).get("mean_reversion")
+        if _base_mr is None:
+            _base_mr = _cq.get("min_candidate_r_multiple")
+
+        c1, c2, c3 = st.columns(3)
+        c1.metric("MR reject 24h (low R)", _mr_sum.get("count_24h", {}).get("CANDIDATE_LOW_PLANNED_R", 0))
+        c2.metric("MR reject 24h (no reversal)", _mr_sum.get("count_24h", {}).get("MR_NO_REVERSAL_CONFIRMATION", 0))
+        c3.metric("MR experiment active (paper)", "yes" if _mr_exp_on else "no")
+
+        _do_scorecard = st.checkbox(
+            "Chạy MR decision scorecard (forward replay Binance, tối đa 80 reject / 7d)",
+            value=False,
+            key="mr_scorecard_replay",
+        )
+        _ev_timeout = st.checkbox(
+            "EV strict: gồm timeout (mark-to-close trên nến cuối window)",
+            value=False,
+            key="mr_ev_include_timeout",
+        )
+        _sc = None
+        if _do_scorecard:
+            _sc = build_mr_decision_scorecard(
+                _mr_rows,
+                fetch_klines=lambda sym, lim: get_klines_1h(sym, limit=lim),
+                max_replays=80,
+                ev_include_timeout_mark_to_market=_ev_timeout,
+            )
+            _hl = (_sc.get("highlights") or {})
+            if _hl.get("likely_too_strict_low_r_gate") or _hl.get("likely_too_strict_reversal_gate"):
+                st.warning(_hl.get("likely_too_strict_detail") or "Tín hiệu: rule có thể đang quá chặt (missed winner cao).")
+            if _hl.get("protective_filter_low_r"):
+                st.success(_hl.get("protective_filter_detail") or "Filter low-R đang bảo vệ tốt (good reject cao).")
+
+            _score_rows = []
+            for _k, _v in (_sc.get("reject_types") or {}).items():
+                if not isinstance(_v, dict):
+                    continue
+                _score_rows.append(
+                    {
+                        "reject_type": _v.get("reject_type", _k),
+                        "count_24h": _v.get("count_24h"),
+                        "count_7d": _v.get("count_7d"),
+                        "replay_n": _v.get("replay_sample_size"),
+                        "good_reject_rate": _v.get("good_reject_rate"),
+                        "missed_winner_rate": _v.get("missed_winner_rate"),
+                        "ambiguous_rate": _v.get("ambiguous_rate"),
+                        "neither_rate": _v.get("neither_rate"),
+                        "avg_bars_to_outcome": _v.get("avg_bars_to_outcome"),
+                    }
+                )
+            if _score_rows:
+                st.markdown("**MR reject scorecard (replay)**")
+                st.dataframe(pd.DataFrame(_score_rows), width="stretch")
+
+            _ev = _sc.get("ev_summary") or {}
+            _ev_by_rc = _ev.get("by_reject_type") or {}
+            _ev_rows = []
+            for _erk, _erv in _ev_by_rc.items():
+                if not isinstance(_erv, dict):
+                    continue
+                _st = _erv.get("strict") or {}
+                _co = _erv.get("conservative") or {}
+                _ev_rows.append(
+                    {
+                        "reject_type": _erk,
+                        "strict_n": _st.get("sample_size"),
+                        "expected_r_strict": _st.get("expected_r_if_taken"),
+                        "avg_mfe_strict": _st.get("avg_mfe_r"),
+                        "avg_mae_strict": _st.get("avg_mae_r"),
+                        "assessment_strict": _st.get("assessment"),
+                        "cons_n": _co.get("sample_size"),
+                        "expected_r_conservative": _co.get("expected_r_if_taken"),
+                        "assessment_conservative": _co.get("assessment"),
+                    }
+                )
+            if _ev_rows:
+                st.markdown("**MR expected R if taken (EV — Phase 1)**")
+                st.caption(
+                    "Strict: ambiguous → loại khỏi mean; timeout/neither → loại trừ nếu không tick checkbox phía trên. "
+                    "Conservative: ambiguous = 0R, timeout = mark-to-close."
+                )
+                st.dataframe(pd.DataFrame(_ev_rows), width="stretch")
+                _glo = (_ev.get("global") or {}).get("strict") or {}
+                if int(_glo.get("sample_size") or 0) >= 8 and _glo.get("assessment") == "positive_ev_if_taken":
+                    st.info(
+                        "Global strict EV dương — xem kết hợp với missed_winner_rate ở scorecard trước khi nới rule."
+                    )
+
+            _cap = _sc.get("capital_impact_summary") or {}
+            _cap_by = _cap.get("by_reject_type") or {}
+            _cap_rows = []
+            for _crk, _crv in _cap_by.items():
+                if not isinstance(_crv, dict):
+                    continue
+                _cst = _crv.get("strict") or {}
+                _cco = _crv.get("conservative") or {}
+                _cap_rows.append(
+                    {
+                        "reject_type": _crk,
+                        "n_sized_strict": _cst.get("sample_size_with_sizing"),
+                        "missing_sizing": _cst.get("missing_sizing_fraction_rows"),
+                        "expected_equity_strict": _cst.get("expected_equity_impact_if_taken"),
+                        "assessment_strict": _cst.get("assessment"),
+                        "n_sized_cons": _cco.get("sample_size_with_sizing"),
+                        "expected_equity_conservative": _cco.get("expected_equity_impact_if_taken"),
+                    }
+                )
+            if _cap_rows:
+                st.markdown("**MR capital impact (Phase 2 — expected equity if taken)**")
+                st.caption(
+                    "≈ mean(realized_R × risk_fraction). Cần `mr_reject_sizing_snapshot` trong payload (reject mới sau deploy). "
+                    "Log cũ → cột sizing = 0 / thiếu."
+                )
+                st.dataframe(pd.DataFrame(_cap_rows), width="stretch")
+                _pr = _cap.get("priority_if_positive_ev_strict") or []
+                if _pr:
+                    st.markdown("**Ưu tiên xem (strict equity impact, giảm dần)**")
+                    st.dataframe(pd.DataFrame(_pr[:8]), width="stretch")
+
+            _buck = _sc.get("planned_r_buckets_low_r_only") or {}
+            if _buck:
+                st.markdown("**Low planned R — missed_winner_rate theo bucket**")
+                _br = []
+                for _bk, _bv in _buck.items():
+                    if isinstance(_bv, dict):
+                        _br.append(
+                            {
+                                "bucket": _bk,
+                                "replay_n": _bv.get("replay_sample_in_bucket"),
+                                "missed_winner_rate": _bv.get("missed_winner_rate"),
+                                "good_reject_rate": _bv.get("good_reject_rate"),
+                            }
+                        )
+                st.dataframe(pd.DataFrame(_br), width="stretch")
+            _reg = _sc.get("by_regime") or {}
+            if _reg:
+                st.markdown("**Theo regime (replay + count log 24h/7d)**")
+                _rr = []
+                for _rk, _rv in _reg.items():
+                    if isinstance(_rv, dict):
+                        _rr.append(
+                            {
+                                "regime": _rk,
+                                "count_24h": _rv.get("count_24h"),
+                                "count_7d": _rv.get("count_7d"),
+                                "replay_n": _rv.get("replay_sample_size"),
+                                "missed_winner_rate": _rv.get("missed_winner_rate"),
+                                "good_reject_rate": _rv.get("good_reject_rate"),
+                            }
+                        )
+                st.dataframe(pd.DataFrame(_rr), width="stretch")
+
+            _gov = build_mr_experiment_governance(
+                scorecard=_sc,
+                is_live_binance_execution=_live_bin,
+                base_mr_min_mean_reversion=float(_base_mr) if _base_mr is not None else None,
+            )
+            st.markdown("**Experiment governance**")
+            st.dataframe(
+                pd.DataFrame(
+                    [
+                        {
+                            "experiment_active": _gov.get("experiment_active"),
+                            "applies_runtime": _gov.get("experiment_applies_runtime"),
+                            "paper_guard_respected": _gov.get("paper_only_guard_respected"),
+                            "promote": _gov.get("promote_recommendation"),
+                            "detail": _gov.get("promote_detail"),
+                        }
+                    ]
+                ),
+                width="stretch",
+            )
+            with st.expander("Scorecard JSON đầy đủ", expanded=False):
+                st.json(_sc)
+            with st.expander("Governance JSON đầy đủ", expanded=False):
+                st.json(_gov)
+
+        with st.expander("MR experiment config (config/mr_experiments.v1.json)", expanded=False):
+            st.caption(
+                "Mặc định **không** có file → experiment tắt. Copy `config/mr_experiments.v1.example.json` → "
+                "`mr_experiments.v1.json`, bật `enabled` + chỉ chạy paper khi `require_paper_execution=true`."
+            )
+            st.json(_mr_exp_raw)
+
+        with st.expander("MR rejects — đếm 24h/7d + replay đơn giản (legacy)", expanded=False):
+            st.json(_mr_sum)
+            _do_replay = st.checkbox(
+                "Forward replay legacy (tối đa 30)",
+                value=False,
+                key="mr_replay_legacy",
+            )
+            if _do_replay:
+                _fr = forward_replay_summary(
+                    _mr_rows,
+                    fetch_klines=lambda sym, lim: get_klines_1h(sym, limit=lim),
+                    max_replays=30,
+                )
+                st.json(_fr)
+
+        with st.expander("Near-miss candidates (7d)", expanded=True):
+            st.caption(
+                "Các lần bị chặn gần đây: planned_R, min_required_R, khoảng cách ngưỡng, reversal flags, regime, %24h."
+            )
+            if _nm_tbl:
+                st.dataframe(pd.DataFrame(_nm_tbl), width="stretch")
+                _nmr = near_miss_regime_breakdown(_nm_tbl)
+                if _nmr:
+                    st.markdown("**Near-miss theo regime × reason**")
+                    st.dataframe(pd.DataFrame(_nmr), width="stretch")
+            else:
+                st.caption("Chưa có dòng MR reject trong decision_log.")
+
+        with st.expander("Profit layer — MR đã đóng (DB + journal + move_sl log)", expanded=False):
+            _pa = mr_closed_trades_audit(db, portfolio_name="Paper Portfolio", limit=120)
+            st.json(_pa.get("summary", {}))
+            if _pa.get("rows"):
+                st.dataframe(pd.DataFrame(_pa["rows"]), width="stretch")
+    except Exception as _mr_dash_e:
+        st.caption(f"MR analytics: {_mr_dash_e}")
+
+    st.subheader("Brain V4 (P1 trace)")
+    try:
+        with SessionLocal() as _db_br:
+            from core.brain.persistence import fetch_latest_cycle_summary
+
+            _bundle = fetch_latest_cycle_summary(_db_br)
+        if _bundle and "error" not in _bundle:
+            _cyc = _bundle.get("cycle") or {}
+            _cid = str(_cyc.get("id") or "")
+            _mkt = str(_cyc.get("market_decision_trace_id") or "")
+            st.caption(
+                f"Cycle `{_cid[:8]}…` — started {_cyc.get('started_at')} — "
+                f"market_trace `{_mkt[:8]}…` — hash `{str(_cyc.get('config_hash_v4') or '')[:16]}…`"
+            )
+            _pols = _bundle.get("policy_mode_events") or []
+            if _pols:
+                st.markdown("**Policy (tick gần nhất)**")
+                st.json(_pols[-1])
+            st.caption(
+                f"Inference: {len(_bundle.get('state_inference_events') or [])} | "
+                f"CP: {len(_bundle.get('change_point_events') or [])} | "
+                f"Reflex: {len(_bundle.get('reflex_action_events') or [])}"
+            )
+            with st.expander("Full cycle bundle", expanded=False):
+                st.json(_bundle)
+        else:
+            st.caption("Chưa có bản ghi brain cycle (Worker + `p1.persistence.enabled` sẽ ghi DB).")
+    except Exception as _e:
+        st.caption(f"Không đọc brain trace: {_e}")
+
+    try:
+        from core.brain.p2_dashboard_ui import render_brain_p2_sections
+
+        render_brain_p2_sections(SessionLocal, portfolio_name="Paper Portfolio")
+    except Exception as _e:
+        st.caption(f"Brain P2 dashboard: {_e}")
+
+    if signals_now:
+        st.info(
+            f"Có **{len(signals_now)}** dòng ứng viên trong scope **`{_runtime_single_strategy or 'tất cả'}`** "
+            "(không phải lệnh đã phê duyệt). Xem bảng **Ứng viên / pipeline** bên dưới."
+        )
+    else:
+        st.info(
+            f"Không có ứng viên trong scope **`{_runtime_single_strategy or 'tất cả'}`** (regime + điều kiện chiến lược). "
+            "Worker cũng sẽ không có candidate ở bước evaluate cho strategy đang bật."
+        )
     # Trang thai risk engine
     daily_realized = round(sum(t.pnl_usd for t in trades if t.action == "close" and t.created_at and t.created_at.date() == date.today()), 2) if trades else 0
     daily_limit = -settings.default_capital_usd * settings.max_daily_loss_pct
-    slots_left = max(0, settings.max_concurrent_trades - open_count)
+    _mc_risk = (
+        int(_runtime_snap["max_concurrent_trades_effective"])
+        if _runtime_snap and _runtime_snap.get("max_concurrent_trades_effective") is not None
+        else int(settings.max_concurrent_trades)
+    )
+    slots_left = max(0, _mc_risk - open_count)
     st.markdown("**Risk engine:** " + (
-        f"Còn {slots_left} slot được mở lệnh ({open_count}/{settings.max_concurrent_trades}). "
+        f"Còn {slots_left} slot được mở lệnh ({open_count}/{_mc_risk}, sau bot_edge). "
         f"Daily PnL = {daily_realized} USD (nếu ≤ {daily_limit:.0f} sẽ TỪ CHỐI mở thêm). "
         + ("Đang an toàn, có thể mở thêm." if slots_left > 0 and daily_realized > daily_limit else "Gần hoặc đã chạm ngưỡng.")
     ))
@@ -586,6 +1450,35 @@ Dashboard chỉ **xem** tín hiệu và lệnh theo dữ liệu hiện tại; vi
     elif scout_results is not None and len(scout_results) == 0:
         st.info("Không tìm thấy token nào có tín hiệu trong top 100 theo volume. Thử lại sau hoặc giảm ngưỡng.")
 
+    # ---- MR-only opportunity source + watchlist fitness ----
+    if (get_effective_single_strategy_mode() or "").strip() == "mean_reversion":
+        st.subheader("MR-only Opportunity Scanner")
+        if mr_dynamic_enabled:
+            st.caption(
+                f"Dynamic shortlist đang bật. Manual watchlist: {len(watchlist)} symbol | "
+                f"MR shortlist: {len(mr_dynamic_symbols)} symbol | Active watchlist: {len(active_watchlist)} symbol."
+            )
+        try:
+            _mr_rows = scan_mr_candidates(
+                cfg=mr_cfg,
+                available_cash=float(getattr(settings, "default_capital_usd", 1000.0) or 1000.0),
+                capital_usd_for_risk=float(getattr(settings, "default_capital_usd", 1000.0) or 1000.0),
+                risk_pct=float(getattr(settings, "default_risk_pct", 0.01) or 0.01),
+            )
+        except Exception:
+            _mr_rows = []
+        if _mr_rows:
+            st.dataframe(pd.DataFrame(_mr_rows), width="stretch")
+        else:
+            st.info("Scanner chưa tìm thấy MR candidate executable trong top-volume hiện tại.")
+
+        st.subheader("Watchlist Fitness (MR-only)")
+        _fit_rows = watchlist_mr_fitness(active_watchlist, cfg=mr_cfg)
+        if _fit_rows:
+            st.dataframe(pd.DataFrame(_fit_rows), width="stretch")
+        else:
+            st.caption("Chưa có dữ liệu fitness cho active watchlist.")
+
     # ---- Performance metrics ----
     portfolio_id = portfolios[0].id if portfolios else None
     metrics = compute_metrics(db, portfolio_id)
@@ -597,7 +1490,15 @@ Dashboard chỉ **xem** tín hiệu và lệnh theo dữ liệu hiện tại; vi
     m4.metric("Max drawdown %", f"{metrics['max_drawdown_pct']:.1f}%")
     m5.metric("Total trades", metrics["total_trades"])
     m6.metric("Tổng lời/lỗ (USD)", f"{metrics['total_pnl_usd']:,.2f}")
-    m7.metric("Avg R", f"{metrics.get('avg_r_multiple', 0):.2f}")
+    if metrics.get("avg_r_trusted"):
+        m7.metric("Avg R (trusted)", f"{metrics.get('avg_r_multiple', 0):.2f}")
+    else:
+        m7.metric("Avg R (trusted)", "—", help="Chưa có lệnh đóng với R hợp lệ (cần realized_r_multiple + risk metadata open+close). Avg R không hiển thị số gây hiểu nhầm.")
+    st.caption(
+        f"Avg R chỉ hiển thị khi có mẫu hợp lệ — valid/total: {metrics.get('valid_r_trade_count', 0)}/{metrics.get('total_trades', 0)} "
+        f"(invalid={metrics.get('invalid_r_trade_count', 0)}, {metrics.get('percent_valid_r_trades', 0):.1f}% valid) | "
+        f"sync/reconcile trades: {metrics.get('sync_reconcile_trade_count', 0)}"
+    )
     m8.metric("Sharpe (sim)", f"{metrics.get('sharpe_simulated', 0):.2f}")
 
     # ---- Chiến lược đang đánh (from open positions) ----
@@ -612,12 +1513,20 @@ Dashboard chỉ **xem** tín hiệu và lệnh theo dữ liệu hiện tại; vi
         if get_effective_enable_live_binance_futures() and bool((getattr(settings, "binance_api_key", None) or "").strip() and (getattr(settings, "binance_api_secret", None) or "").strip()):
             st.caption("💡 **Binance thật đang bật:** Lệnh được tạo tự động khi **Worker đang chạy** (run_all.bat / python apps/worker/runner.py). Chỉ cần chạy Worker, hệ thống tự quyết định mở/đóng theo tín hiệu và risk.")
 
-    # ---- Phân tích điểm vào lệnh (vùng vào, xác suất, tỷ lệ R) ----
-    st.subheader("Phân tích điểm vào lệnh")
-    st.caption("Vùng vào đẹp, xác suất diễn biến, tỷ lệ lợi nhuận R. Khi có tín hiệu này hệ thống gửi Telegram để user vào lệnh.")
+    # ---- Phân tích điểm vào lệnh (vùng vào, xác suất, tỷ lệ R) — từ ứng viên strategy ----
+    st.subheader("Phân tích ứng viên (chưa = lệnh Worker đã duyệt)")
+    _scope_txt = _runtime_single_strategy or "tất cả strategy"
+    st.info(
+        f"**Phạm vi runtime:** ứng viên ở đây chỉ gồm strategy mà Worker đang chạy — hiện tại: **`{_scope_txt}`**. "
+        "Không hiển thị trend/breakout khi đang MR-only."
+    )
+    st.caption(
+        "Heuristic từ **ứng viên strategy** (evaluate + klines 1h). **Không** thay thế volatility guard / context gates / risk. "
+        "Telegram từ Worker vẫn phụ thuộc cycle thật."
+    )
     with st.expander("💡 Hệ thống (rule) vs AI: tại sao có thể khác nhau? Khi nào nên nghe theo?"):
         st.markdown("""
-- **Tín hiệu bảng trên** (long/short tốt, vùng vào, R): do **rule-based** — regime (24h change + volume) + chiến lược (vd. momentum). Xác suất % và R là công thức từ confidence và khoảng cách SL/TP. Hệ thống **không** xem cấu trúc giá (sideway, vùng fake, MA ngắn hạn).
+- **Bảng ứng viên** (long/short, vùng vào, R): **chỉ** regime + `strategy.evaluate` với nến 1h (25 bar) giống Worker ở bước sinh signal. Xác suất % là heuristic từ confidence. **Worker** sau đó còn nhiều lớp (gates, risk) mà Dashboard không mô phỏng ở đây.
 - **Phân tích AI** (tự động mỗi 15 phút hoặc thủ công trong Thao tác nâng cao): AI đọc **nến 1h/5m, giá, volume** và đưa ra góc nhìn **cấu trúc** — support/resistance, tích lũy, "vùng dễ fake", entry đẹp hay không. Có thể **trái với rule** khi AI thấy "không phải entry đẹp" dù rule bật tín hiệu.
 - **Không có "một lệnh đúng" tuyệt đối.** Rule cho tính nhất quán và backtest; AI cho bối cảnh và lọc entry kém. **Khi hai bên trái ngược:** nên thận trọng — giảm size, chờ xác nhận thêm, hoặc bỏ qua; ưu tiên cảnh báo "vùng dễ fake" thường an toàn hơn.
         """)
@@ -626,7 +1535,7 @@ Dashboard chỉ **xem** tín hiệu và lệnh theo dữ liệu hiện tại; vi
             try:
                 a = build_entry_analysis_from_dict(s)
                 side_label = "LONG" if a.side == "long" else "SHORT"
-                with st.expander(f"Vùng {side_label} đẹp — {a.symbol} ({a.strategy})", expanded=True):
+                with st.expander(f"Ứng viên {side_label} — {a.symbol} ({a.strategy}) [chưa duyệt Worker]", expanded=True):
                     st.markdown(f"**Nếu giá lên/xuống:**")
                     st.code(f"{a.entry_zone_low} – {a.entry_zone_high}\n→ {a.side} tốt")
                     st.markdown("**Xác suất hiện tại:**")
@@ -637,21 +1546,28 @@ Dashboard chỉ **xem** tín hiệu và lệnh theo dữ liệu hiện tại; vi
             except Exception as e:
                 st.warning(f"Không tạo được phân tích cho {s.get('symbol')}: {e}")
     else:
-        st.info("Hiện tại không có tín hiệu nào. Khi có, đây sẽ hiện vùng vào lệnh, xác suất và tỷ lệ R; đồng thời gửi Telegram.")
+        st.info("Không có ứng viên strategy. Khi có, đây hiển thị vùng/R heuristic; Worker vẫn có thể từ chối.")
 
-    # ---- Bảng tín hiệu (raw) ----
-    st.subheader("Tín hiệu / Điểm vào lệnh (theo thời gian thực)")
+    # ---- Bảng ứng viên (raw) ----
+    st.subheader("Bảng ứng viên strategy (theo thời gian thực)")
     _live_on_effective = get_effective_enable_live_binance_futures() and bool((getattr(settings, "binance_api_key", None) or "").strip() and (getattr(settings, "binance_api_secret", None) or "").strip())
+    st.caption(
+        f"Displayed candidates are filtered by **active runtime strategy scope** (now: `{_scope_txt}`), aligned with Worker `single_strategy_mode`."
+    )
     st.info(
-        "Lệnh được mở **tự động** bởi Worker mỗi vài giây (CYCLE_INTERVAL_SECONDS). Dashboard chỉ hiển thị tín hiệu theo giá hiện tại. "
-        + ("Binance thật đang bật: Worker sẽ đặt lệnh lên sàn khi có tín hiệu và risk cho phép." if _live_on_effective else "")
+        "Cột **klines_1h_bars**: số nến 1h đưa vào `evaluate` (25 nếu API OK). Nếu **0**, rationale có thể là fallback giống Worker khi thiếu dữ liệu. "
+        "Mở lệnh thật chỉ khi **Worker** pass risk/volatility/gates. "
+        + ("Binance thật: Worker đặt lệnh khi duyệt xong." if _live_on_effective else "")
     )
     if signals_now:
         sig_df = pd.DataFrame(signals_now)
         st.dataframe(sig_df, width="stretch")
-        st.caption("Regime + strategy cho các token trong watchlist. Entry/SL/TP là gợi ý.")
+        st.caption(
+            "Mỗi hàng = một (symbol, strategy) fire trong **scope runtime**. "
+            + ("MR-only: tối đa một dòng mean_reversion/symbol khi evaluate fire." if _runtime_single_strategy else "Nhiều strategy: cùng symbol có thể nhiều hàng.")
+        )
     else:
-        st.caption("Không có signal nào đang bật. Có thể do regime hoặc điều kiện chiến lược chưa thỏa.")
+        st.caption("Không có ứng viên. Kiểm tra regime / điều kiện chiến lược.")
 
     # ---- Thao tác thủ công (nâng cao): Reset Cash, Chạy cycle ngay + Phân tích tình huống AI ----
     with st.expander("Thao tác thủ công (nâng cao)", expanded=False):
@@ -675,7 +1591,7 @@ Dashboard chỉ **xem** tín hiệu và lệnh theo dữ liệu hiện tại; vi
         if st.button("Chạy cycle ngay", type="secondary", key="run_cycle_now"):
             try:
                 cycle = SimulationCycle()
-                result = cycle.run(db, "Paper Portfolio", get_watchlist())
+                result = cycle.run(db, "Paper Portfolio", active_watchlist)
                 db.commit()
                 opened = result.get("opened", 0)
                 if opened:
@@ -809,6 +1725,7 @@ Dashboard chỉ **xem** tín hiệu và lệnh theo dữ liệu hiện tại; vi
                                 fee_usd=0.0,
                                 pnl_usd=0.0,
                                 note="Đồng bộ từ Binance: không còn vị thế trên sàn",
+                                capital_bucket=normalize_bucket(getattr(p, "capital_bucket", None)),
                             ))
                             closed_count += 1
                     db.flush()
@@ -833,6 +1750,7 @@ Dashboard chỉ **xem** tín hiệu và lệnh theo dữ liệu hiện tại; vi
                             confidence=0.0,
                             opened_at=datetime.utcnow(),
                             is_open=True,
+                            capital_bucket="core",
                         )
                         db.add(pos)
                         db.flush()
@@ -848,6 +1766,7 @@ Dashboard chỉ **xem** tín hiệu và lệnh theo dữ liệu hiện tại; vi
                             fee_usd=0.0,
                             pnl_usd=0.0,
                             note="Đồng bộ từ Binance: thêm vị thế từ sàn",
+                            capital_bucket="core",
                         ))
                         added_count += 1
                         added_positions.append(pos)
@@ -1006,7 +1925,11 @@ Dashboard chỉ **xem** tín hiệu và lệnh theo dữ liệu hiện tại; vi
     m = reflection.get("metrics") or {}
 
     with st.expander("Số liệu kinh nghiệm (từ lệnh đã đóng)", expanded=True):
-        st.markdown(f"**Tổng lệnh đã đóng:** {m.get('total_trades', 0)} | **Win rate:** {m.get('win_rate', 0)*100:.1f}% | **Profit factor:** {m.get('profit_factor', 0):.2f} | **Avg R:** {m.get('avg_r_multiple', 0):.2f} | **Sharpe (sim):** {m.get('sharpe_simulated', 0):.2f}")
+        _ar = f"{m.get('avg_r_multiple', 0):.2f}" if m.get("avg_r_trusted") else "— (chưa có R hợp lệ)"
+        st.markdown(
+            f"**Tổng lệnh đã đóng:** {m.get('total_trades', 0)} | **Win rate:** {m.get('win_rate', 0)*100:.1f}% | "
+            f"**Profit factor:** {m.get('profit_factor', 0):.2f} | **Avg R (trusted):** {_ar} | **Sharpe (sim):** {m.get('sharpe_simulated', 0):.2f}"
+        )
         acc = m.get("strategy_accuracy") or {}
         if acc:
             st.markdown("**Hiệu quả từng chiến lược (học từ dữ liệu):**")
@@ -1148,10 +2071,10 @@ Dashboard chỉ **xem** tín hiệu và lệnh theo dữ liệu hiện tại; vi
     st.subheader("Profit Layer (v6)")
     st.caption("Sizing động (confidence × regime × strategy weight × allocation), volatility guard, expectancy.")
     try:
-        from core.profit.volatility_guard import load_profit_config
+        from core.profit.profit_config_resolve import load_profit_config_resolved as _load_resolved
         from core.profit.strategy_weight_engine import compute_strategy_weights
         from core.profit.expectancy_engine import compute_expectancy_map
-        profit_cfg = load_profit_config()
+        profit_cfg = _load_resolved()
         with st.expander("Profit Layer Decision (công thức & config)", expanded=False):
             st.markdown("**Công thức size:** `base_size × confidence_mult × regime_score × strategy_weight × portfolio_heat_mult`; volatility guard block/reduce trước risk.")
             if profit_cfg.get("sizing"):
@@ -1188,8 +2111,8 @@ Dashboard chỉ **xem** tín hiệu và lệnh theo dữ liệu hiện tại; vi
         st.caption(f"Profit layer: {e}")
 
     with st.expander("Regime Map (v4)", expanded=False):
-        if quotes_now and watchlist:
-            sym = watchlist[0] if watchlist else None
+        if quotes_now and active_watchlist:
+            sym = active_watchlist[0] if active_watchlist else None
             if sym and sym in quotes_now:
                 q = quotes_now[sym]
                 reg = derive_regime(q.percent_change_24h, q.volume_24h)
@@ -1203,7 +2126,7 @@ Dashboard chỉ **xem** tín hiệu và lệnh theo dữ liệu hiện tại; vi
             else:
                 st.caption("Chưa có giá cho symbol đầu watchlist.")
         else:
-            st.caption("Chưa có watchlist hoặc giá.")
+            st.caption("Chưa có active watchlist hoặc giá.")
 
     st.markdown("**Khuyến nghị (từ rule + dữ liệu + AI):**")
     for item in recs:
@@ -1232,3 +2155,9 @@ if auto_refresh > 0:
     st.caption(f"Tự động refresh sau {auto_refresh} giây...")
     time.sleep(auto_refresh)
     st.rerun()
+
+
+
+
+
+

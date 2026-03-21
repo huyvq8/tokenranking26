@@ -27,3 +27,6 @@ Thumbs.db
 *.log
 *.sqlite
 *.db
+
+# Accidental binaries
+*.exe

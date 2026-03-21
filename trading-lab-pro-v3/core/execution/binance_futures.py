@@ -4,6 +4,7 @@ Thực thi lệnh thật trên Binance Futures (USD-M).
 """
 from __future__ import annotations
 
+import logging
 import hashlib
 import hmac
 import time
@@ -16,6 +17,10 @@ from sqlalchemy.orm import Session
 
 from core.config import settings
 from core.portfolio.models import Portfolio, Position, Trade
+from core.risk.daily_r import MIN_RISK_USD_FOR_R_AGGREGATION
+from core.risk.trade_r_metrics import attach_open_trade_risk_fields
+from core.portfolio.capital_split import normalize_bucket
+from core.profit.thesis_profiles import apply_thesis_fields_to_position
 from core.strategies.base import StrategySignal
 from core.execution.binance_user_stream import (
     RECONCILE_INTERVAL,
@@ -47,6 +52,8 @@ _BALANCE_CACHE_TTL = 60.0  # giây — refresh sau 60s hoặc ngay khi có trade
 _ALGO_ORDERS_CACHE: dict[tuple[str, str, str], tuple[float, list]] = {}  # (base_url, symbol_b, position_side) -> (expiry, list)
 _ALGO_ORDERS_CACHE_TTL = 5.0
 
+_logger = logging.getLogger(__name__)
+
 
 def _binance_symbol(symbol: str) -> str:
     s = (symbol or "").strip().upper()
@@ -77,6 +84,21 @@ def _round_quantity_to_lot_size(qty: float, min_qty: float, step_size: str) -> t
     else:
         out_str = str(int(valid_f))
     return (valid_f, out_str)
+
+
+def try_exchange_lot_for_executor(executor: object, symbol: str) -> dict | None:
+    """
+    If executor is Binance Futures, return LOT_SIZE / minNotional dict for dashboard + sizing diagnostics.
+    Otherwise None (paper / other backends).
+    """
+    if type(executor).__name__ != "BinanceFuturesExecutor":
+        return None
+    try:
+        symbol_b = _binance_symbol(symbol)
+        base_url = getattr(executor, "base_url", "") or ""
+        return _get_lot_size(base_url, symbol_b)
+    except Exception:
+        return None
 
 
 def _get_lot_size(base_url: str, symbol_b: str) -> dict:
@@ -310,6 +332,7 @@ class BinanceFuturesExecutor:
         quantity_saved = float(exec_qty_str) if exec_qty_str else exec_qty
 
         # Ghi vào DB ngay sau khi lệnh MARKET thành công → "Lệnh đang mở" luôn đồng bộ với Binance
+        bucket = normalize_bucket(getattr(signal, "capital_bucket", None))
         position = Position(
             portfolio_id=portfolio_id,
             symbol=signal.symbol,
@@ -318,13 +341,17 @@ class BinanceFuturesExecutor:
             entry_price=avg_price,
             quantity=quantity_saved,
             stop_loss=signal.stop_loss,
+            initial_stop_loss=signal.stop_loss,
             take_profit=signal.take_profit,
             confidence=signal.confidence,
             opened_at=datetime.utcnow(),
             is_open=True,
             scale_in_count=0,
             initial_entry_price=avg_price,
+            entry_regime=(getattr(signal, "regime", None) or None),
+            capital_bucket=bucket,
         )
+        apply_thesis_fields_to_position(position, signal)
         db.add(position)
         db.flush()
         use_trailing = (
@@ -413,40 +440,101 @@ class BinanceFuturesExecutor:
             fee_usd=0.0,
             pnl_usd=0.0,
             note="".join(trade_note_parts),
+            capital_bucket=bucket,
         )
         db.add(trade)
+        db.flush()
+        attach_open_trade_risk_fields(
+            trade,
+            entry_price=avg_price,
+            quantity=quantity_saved,
+            signal=signal,
+        )
         db.flush()
         base = getattr(self, "base_url", "") or ""
         _BALANCE_CACHE.pop(base, None)  # refresh balance sau khi mở lệnh
         return position
 
+    def _live_position_quantity(self, position: Position) -> float | None:
+        """REST positionAmt for this symbol/side — tránh reduceOnly 400 do qty > thực tế sau partial/fee drift."""
+        symbol_b = _binance_symbol(position.symbol)
+        try:
+            data = self._signed_request("GET", "/fapi/v2/positionRisk", {"symbol": symbol_b})
+        except Exception:
+            return None
+        if not isinstance(data, list):
+            return None
+        if self._hedge_mode is None:
+            self._hedge_mode = _is_hedge_mode(self)
+        want_long = (position.side or "").lower() == "long"
+        for item in data:
+            if (item.get("symbol") or "") != symbol_b:
+                continue
+            try:
+                amt = float(item.get("positionAmt", 0) or 0)
+            except (TypeError, ValueError):
+                continue
+            if abs(amt) < 1e-12:
+                continue
+            ps = str(item.get("positionSide") or "BOTH").upper()
+            if self._hedge_mode:
+                if want_long and ps == "LONG" and amt > 0:
+                    return abs(amt)
+                if not want_long and ps == "SHORT" and amt < 0:
+                    return abs(amt)
+            else:
+                if (amt > 0 and want_long) or (amt < 0 and not want_long):
+                    return abs(amt)
+        return None
+
     def close_position(
         self, db: Session, position: Position, exit_price: float, note: str = ""
     ) -> Trade:
-        """Đóng vị thế trên Binance bằng lệnh MARKET (reduceOnly), rồi cập nhật DB."""
+        """Đóng vị thế: MARKET; one-way dùng reduceOnly, hedge mode không gửi reduceOnly (tránh -1106)."""
         symbol_b = _binance_symbol(position.symbol)
         close_side = "SELL" if position.side == "long" else "BUY"
         if self._hedge_mode is None:
             self._hedge_mode = _is_hedge_mode(self)
         position_side = ("LONG" if position.side == "long" else "SHORT") if self._hedge_mode else "BOTH"
-        qty_str = str(round(position.quantity, 8))
+        lot = _get_lot_size(self.base_url, symbol_b)
+        live_qty = self._live_position_quantity(position)
+        want = float(position.quantity or 0)
+        if live_qty is not None:
+            want = min(want, live_qty)
+        if want <= 0:
+            raise RuntimeError(
+                f"No closable quantity for {position.symbol} (db_qty={position.quantity}, live_qty={live_qty})"
+            )
+        qty_str = _quantity_to_string(want, lot)
+        qf = float(qty_str)
+        min_q = float(lot.get("minQty", 0.001) or 0.001)
+        if qf + 1e-12 < min_q:
+            raise RuntimeError(f"Close qty {qty_str} below minQty {min_q} for {symbol_b}")
         try:
-            res = self._signed_request("POST", "/fapi/v1/order", {
+            # Hedge Mode: Binance -1106 if reduceOnly is sent (not allowed with positionSide LONG/SHORT).
+            _ord: dict[str, str] = {
                 "symbol": symbol_b,
                 "side": close_side,
                 "type": "MARKET",
                 "quantity": qty_str,
-                "reduceOnly": "true",
                 "positionSide": position_side,
                 "newOrderRespType": "RESULT",
-            })
-            exit_price = float(res.get("avgPrice") or res.get("price") or exit_price)
-        except Exception:
-            pass
+            }
+            if not self._hedge_mode:
+                _ord["reduceOnly"] = "true"
+            res = self._signed_request("POST", "/fapi/v1/order", _ord)
+            exit_px = float(res.get("avgPrice") or res.get("price") or exit_price)
+            exec_qty = float(res.get("executedQty") or qty_str)
+            exec_qty = float(_quantity_to_string(exec_qty, lot))
+        except Exception as e:
+            _logger.warning("Binance close_position failed symbol=%s: %s", position.symbol, e)
+            raise
         _BALANCE_CACHE.pop(getattr(self, "base_url", "") or "", None)
+        position.quantity = exec_qty
         from core.execution.simulator import PaperExecutionSimulator
+
         sim = PaperExecutionSimulator()
-        return sim.close_position(db, position, exit_price, note or "Đóng thủ công (Futures)")
+        return sim.close_position(db, position, exit_px, note or "Đóng (Futures)")
 
     def reduce_position(
         self,
@@ -456,8 +544,8 @@ class BinanceFuturesExecutor:
         exit_price: float,
         note: str = "",
     ) -> Trade | None:
-        """Chốt một phần vị thế (partial TP) trên Binance: lệnh MARKET reduceOnly, cập nhật DB."""
-        if reduce_quantity <= 0 or reduce_quantity >= position.quantity:
+        """Partial TP: MARKET; reduceOnly chỉ khi one-way (hedge: bỏ — API -1106)."""
+        if reduce_quantity <= 0:
             return None
         symbol_b = _binance_symbol(position.symbol)
         close_side = "SELL" if position.side == "long" else "BUY"
@@ -465,30 +553,50 @@ class BinanceFuturesExecutor:
             self._hedge_mode = _is_hedge_mode(self)
         position_side = ("LONG" if position.side == "long" else "SHORT") if self._hedge_mode else "BOTH"
         lot = _get_lot_size(self.base_url, symbol_b)
-        min_qty = lot.get("minQty", 0.001)
-        step = lot.get("stepSize", "0.001")
-        qty_str = _quantity_to_string(reduce_quantity, lot)
-        if float(qty_str) <= 0:
+        min_qty = float(lot.get("minQty", 0.001) or 0.001)
+        live_qty = self._live_position_quantity(position)
+        cap = float(position.quantity or 0)
+        if live_qty is not None:
+            cap = min(cap, live_qty)
+        if cap <= 0:
+            return None
+        rq = min(float(reduce_quantity), cap)
+        if rq <= 0:
+            return None
+        qty_str = _quantity_to_string(rq, lot)
+        q_round = float(qty_str)
+        if q_round <= 0 or q_round + 1e-12 < min_qty:
+            return None
+        if q_round >= cap - 1e-12:
             return None
         try:
-            res = self._signed_request("POST", "/fapi/v1/order", {
+            _ord_r: dict[str, str] = {
                 "symbol": symbol_b,
                 "side": close_side,
                 "type": "MARKET",
                 "quantity": qty_str,
-                "reduceOnly": "true",
                 "positionSide": position_side,
                 "newOrderRespType": "RESULT",
-            })
+            }
+            if not self._hedge_mode:
+                _ord_r["reduceOnly"] = "true"
+            res = self._signed_request("POST", "/fapi/v1/order", _ord_r)
             exit_price = float(res.get("avgPrice") or res.get("price") or exit_price)
             exec_qty = float(res.get("executedQty") or qty_str)
-        except Exception:
-            from core.execution.simulator import PaperExecutionSimulator
-            return PaperExecutionSimulator().reduce_position(db, position, reduce_quantity, exit_price, note)
+            exec_qty = float(_quantity_to_string(exec_qty, lot))
+        except Exception as e:
+            _logger.warning("Binance reduce_position failed symbol=%s: %s", position.symbol, e)
+            return None
         position.quantity = round(position.quantity - exec_qty, 8)
         direction = 1 if position.side == "long" else -1
         gross_pnl = (exit_price - position.entry_price) * exec_qty * direction
-        risk_usd = abs(position.entry_price - position.stop_loss) * exec_qty if position.stop_loss else None
+        sl_for_r = getattr(position, "initial_stop_loss", None)
+        if sl_for_r is None:
+            sl_for_r = position.stop_loss
+        risk_usd = abs(position.entry_price - sl_for_r) * exec_qty if sl_for_r is not None else None
+        if risk_usd is not None and float(risk_usd) < MIN_RISK_USD_FOR_R_AGGREGATION:
+            risk_usd = None
+        bpart = normalize_bucket(getattr(position, "capital_bucket", None))
         trade = Trade(
             portfolio_id=position.portfolio_id,
             position_id=position.id,
@@ -502,6 +610,7 @@ class BinanceFuturesExecutor:
             pnl_usd=round(gross_pnl, 4),
             risk_usd=round(risk_usd, 4) if risk_usd is not None else None,
             note=note or "Partial TP (Binance reduceOnly)",
+            capital_bucket=bpart,
         )
         db.add(trade)
         db.flush()
@@ -556,6 +665,7 @@ class BinanceFuturesExecutor:
         position.scale_in_count = (getattr(position, "scale_in_count", 0) or 0) + 1
         if getattr(position, "initial_entry_price", None) is None:
             position.initial_entry_price = prev_entry
+        bscale = normalize_bucket(getattr(position, "capital_bucket", None))
         trade = Trade(
             portfolio_id=position.portfolio_id,
             position_id=position.id,
@@ -568,6 +678,7 @@ class BinanceFuturesExecutor:
             fee_usd=0.0,
             pnl_usd=0.0,
             note=f"Scale-in Binance add qty={exec_qty} avg={avg_price}",
+            capital_bucket=bscale,
         )
         db.add(trade)
         db.flush()

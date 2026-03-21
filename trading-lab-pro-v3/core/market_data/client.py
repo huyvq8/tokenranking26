@@ -7,6 +7,7 @@ from typing import Iterable
 import httpx
 
 from core.config import settings
+from core.market_data.binance_http_telemetry import record_binance_http_response
 
 # Khi bật đánh thật Binance Futures: chỉ gọi fapi (bỏ spot) để tránh 400 cho symbol chỉ có trên Futures (vd. SIRENUSDT).
 def _use_futures_only_for_quotes() -> bool:
@@ -22,6 +23,7 @@ BINANCE_SPOT_TICKER_24HR = "https://api.binance.com/api/v3/ticker/24hr"
 BINANCE_SPOT_TICKER_PRICE = "https://api.binance.com/api/v3/ticker/price"
 # Binance Futures USD-M (một số cặp chỉ có trên Futures, ví dụ SIRENUSDT)
 BINANCE_FUTURES_TICKER_24HR = "https://fapi.binance.com/fapi/v1/ticker/24hr"
+BINANCE_FUTURES_EXCHANGE_INFO = "https://fapi.binance.com/fapi/v1/exchangeInfo"
 BINANCE_FUTURES_TICKER_PRICE = "https://fapi.binance.com/fapi/v1/ticker/price"
 BINANCE_FUTURES_KLINES = "https://fapi.binance.com/fapi/v1/klines"
 BINANCE_SPOT_KLINES = "https://api.binance.com/api/v3/klines"
@@ -29,6 +31,28 @@ CACHE_TTL_SECONDS = 10
 # Cache nến: TTL theo interval (document/request — không cần fetch mỗi 10s cho 1h/4h).
 KLINES_CACHE_TTL = {"1h": 120, "5m": 30, "4h": 600, "15m": 45}
 DEFAULT_KLINES_TTL = 120
+
+
+def fetch_binance_futures_exchange_info_raw() -> dict:
+    """Một GET exchangeInfo (USD-M). Dùng cho universe/discovery — không gọi theo từng symbol."""
+    with httpx.Client(timeout=60) as client:
+        r = client.get(BINANCE_FUTURES_EXCHANGE_INFO)
+        record_binance_http_response(r)
+        r.raise_for_status()
+        data = r.json()
+    return data if isinstance(data, dict) else {}
+
+
+def fetch_binance_futures_24hr_tickers_bulk_raw() -> list[dict]:
+    """Một GET ticker/24hr không truyền symbol → toàn bộ cặp Futures. Không dùng N request cho discovery."""
+    with httpx.Client(timeout=60) as client:
+        r = client.get(BINANCE_FUTURES_TICKER_24HR)
+        record_binance_http_response(r)
+        r.raise_for_status()
+        data = r.json()
+    return data if isinstance(data, list) else []
+
+
 # Cache 24h stats khi dùng WS (WS chỉ có giá; regime cần change_24h + volume_24h)
 _FUTURES_24H_CACHE: dict[str, tuple[float, float, float]] = {}  # symbol -> (expiry_monotonic, pct, volume)
 _FUTURES_24H_CACHE_TTL = 60.0
@@ -101,10 +125,12 @@ class BinanceClient:
                 for url_24hr, url_price in endpoints:
                     try:
                         r = client.get(url_24hr, params={"symbol": bin_sym})
+                        record_binance_http_response(r)
                         if r.status_code == 429:
                             retry_after = int(r.headers.get("Retry-After", 60))
                             time.sleep(min(max(retry_after, 10), 120))
                             r = client.get(url_24hr, params={"symbol": bin_sym})
+                            record_binance_http_response(r)
                         r.raise_for_status()
                         data = r.json()
                         result[sym] = MarketQuote(
@@ -118,6 +144,7 @@ class BinanceClient:
                     except Exception:
                         try:
                             r2 = client.get(url_price, params={"symbol": bin_sym})
+                            record_binance_http_response(r2)
                             r2.raise_for_status()
                             data = r2.json()
                             result[sym] = MarketQuote(
@@ -162,10 +189,12 @@ class BinanceClient:
             try:
                 with httpx.Client(timeout=15) as client:
                     r = client.get(base, params={"symbol": bin_sym, "interval": interval, "limit": limit})
+                    record_binance_http_response(r)
                     if r.status_code == 429:
                         retry_after = min(max(int(r.headers.get("Retry-After", 60)), 10), 120)
                         time.sleep(retry_after)
                         r = client.get(base, params={"symbol": bin_sym, "interval": interval, "limit": limit})
+                        record_binance_http_response(r)
                     r.raise_for_status()
                     arr = r.json()
             except Exception:
@@ -192,11 +221,20 @@ class BinanceClient:
         """Lấy nến 4h cho xu hướng (trend filter). Cache 300s để tiết kiệm API."""
         return self.get_klines(symbol, interval="4h", limit=limit)
 
+    def fetch_futures_exchange_info(self) -> dict:
+        """Alias module-level: một request toàn bộ symbol metadata (PERPETUAL, TRADING, ...)."""
+        return fetch_binance_futures_exchange_info_raw()
+
+    def fetch_futures_24hr_tickers_bulk(self) -> list[dict]:
+        """Một request toàn bộ ticker 24h USD-M — anti rate-limit cho universe pre-rank."""
+        return fetch_binance_futures_24hr_tickers_bulk_raw()
+
     def get_top_quotes_by_volume(self, top_n: int = 100, min_volume_usd: float = 500_000) -> dict[str, MarketQuote]:
         """Lấy top symbol (USDT) theo volume 24h từ Binance Spot. Dùng cho discovery token có dấu hiệu."""
         try:
             with httpx.Client(timeout=30) as client:
                 r = client.get(BINANCE_SPOT_TICKER_24HR)
+                record_binance_http_response(r)
                 r.raise_for_status()
                 arr = r.json()
         except Exception:
@@ -295,6 +333,20 @@ def get_klines_4h(symbol: str, limit: int = 6) -> list[Kline1h]:
     return BinanceClient().get_klines_4h(symbol, limit)
 
 
+def get_top_symbols_quotes_by_volume(
+    top_n: int = 100,
+    min_volume_usd: float = 500_000,
+) -> dict[str, MarketQuote]:
+    """
+    Public helper cho discovery scanner.
+    Dùng BinanceClient để lấy top symbol USDT theo quoteVolume 24h.
+    """
+    return BinanceClient().get_top_quotes_by_volume(
+        top_n=int(top_n),
+        min_volume_usd=float(min_volume_usd),
+    )
+
+
 def _fetch_futures_24h_for_symbols(symbols_list: list[str]) -> dict[str, tuple[float, float]]:
     """Lấy priceChangePercent và quoteVolume 24h từ fapi/v1/ticker/24hr. Cache 60s. Trả về {symbol: (pct, volume)}."""
     global _FUTURES_24H_CACHE
@@ -307,6 +359,7 @@ def _fetch_futures_24h_for_symbols(symbols_list: list[str]) -> dict[str, tuple[f
                 for sym in to_fetch:
                     try:
                         r = client.get(BINANCE_FUTURES_TICKER_24HR, params={"symbol": _binance_symbol(sym)})
+                        record_binance_http_response(r)
                         r.raise_for_status()
                         data = r.json()
                         pct = float(data.get("priceChangePercent", 0) or 0)

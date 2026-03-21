@@ -4,17 +4,14 @@ from pathlib import Path
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-_DASHBOARD_OVERRIDES_PATH = Path(__file__).resolve().parent.parent / "dashboard_overrides.json"
+from core.dashboard_overrides_io import DASHBOARD_OVERRIDES_FILE, load_dashboard_overrides
+
+_DASHBOARD_OVERRIDES_PATH = DASHBOARD_OVERRIDES_FILE
 
 
 def _load_dashboard_overrides() -> dict:
     """Đọc cấu hình override từ dashboard (Binance, kill switch v5, ...)."""
-    if _DASHBOARD_OVERRIDES_PATH.exists():
-        try:
-            return json.loads(_DASHBOARD_OVERRIDES_PATH.read_text(encoding="utf-8"))
-        except Exception:
-            pass
-    return {}
+    return load_dashboard_overrides()
 
 
 def _save_dashboard_overrides_merged(updates: dict) -> None:
@@ -104,6 +101,11 @@ def get_effective_single_strategy_mode() -> str:
 def save_single_strategy_mode(strategy_name: str) -> None:
     """Lưu single strategy (rỗng = tắt)."""
     _save_dashboard_overrides_merged({"single_strategy": (strategy_name or "").strip()})
+
+
+def get_dashboard_overrides_path() -> Path:
+    """Path to dashboard_overrides.json (kill switch, Binance toggles, single_strategy)."""
+    return _DASHBOARD_OVERRIDES_PATH
 
 
 _ENV_PATH = Path(__file__).resolve().parent.parent / ".env"

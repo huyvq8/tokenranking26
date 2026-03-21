@@ -29,6 +29,8 @@ class Position(Base):
     entry_price: Mapped[float] = mapped_column(Float)
     quantity: Mapped[float] = mapped_column(Float)
     stop_loss: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # SL tại lúc mở (không đổi khi trailing) — dùng cho realized R / kill switch để không phình R khi SL sát entry
+    initial_stop_loss: Mapped[float | None] = mapped_column(Float, nullable=True)
     take_profit: Mapped[float | None] = mapped_column(Float, nullable=True)
     confidence: Mapped[float] = mapped_column(Float, default=0.0)
     opened_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
@@ -38,6 +40,21 @@ class Position(Base):
     # Smart Scale-In (document/budget): so lan da add vao vi the; entry lan dau de so sanh rule gia.
     scale_in_count: Mapped[int] = mapped_column(Integer, default=0)
     initial_entry_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # Regime tại lúc mở lệnh (từ signal.regime) — dùng combo learning strategy+symbol+regime
+    entry_regime: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    # Capital split: core (mặc định) vs fast — risk/journal theo bucket (document/capital_split_fast_trading_module.md)
+    capital_bucket: Mapped[str] = mapped_column(String(16), default="core", index=True)
+    # Brain P2 + thesis-aware (docs/brain-v4-p2-v8-thesis-merged.md §7.2)
+    thesis_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    thesis_version: Mapped[str] = mapped_column(String(16), default="1")
+    thesis_metadata_json: Mapped[str] = mapped_column(Text, default="{}")
+    thesis_state: Mapped[str] = mapped_column(String(16), default="NORMAL")
+    thesis_last_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    thesis_last_reason: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    thesis_warning_count: Mapped[int] = mapped_column(Integer, default=0)
+    thesis_danger_count: Mapped[int] = mapped_column(Integer, default=0)
+    zone_shift_risk_score: Mapped[float | None] = mapped_column(Float, nullable=True)
+    zone_shift_risk_level: Mapped[str | None] = mapped_column(String(16), nullable=True)
 
     portfolio: Mapped["Portfolio"] = relationship(back_populates="positions")
 
@@ -57,8 +74,22 @@ class Trade(Base):
     fee_usd: Mapped[float] = mapped_column(Float, default=0.0)
     pnl_usd: Mapped[float] = mapped_column(Float, default=0.0)
     risk_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # Entry snapshot (action=open): planned reward/risk, sizing/risk at intended SL
+    planned_r_multiple: Mapped[float | None] = mapped_column(Float, nullable=True)
+    initial_risk_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    risk_per_unit: Mapped[float | None] = mapped_column(Float, nullable=True)
+    notional_usd: Mapped[float | None] = mapped_column(Float, nullable=True)
+    intended_entry_price: Mapped[float | None] = mapped_column(Float, nullable=True)
+    intended_stop_loss: Mapped[float | None] = mapped_column(Float, nullable=True)
+    intended_take_profit: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # Close metadata (action=close)
+    close_source: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    realized_r_multiple: Mapped[float | None] = mapped_column(Float, nullable=True)
+    capital_bucket: Mapped[str] = mapped_column(String(16), default="core", index=True)
     note: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    brain_cycle_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    decision_trace_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
 
     portfolio: Mapped["Portfolio"] = relationship(back_populates="trades")
 

@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "enabled": true,
+  "min_candidate_r_multiple": 0.2,
+  "min_candidate_r_multiple_by_strategy": {
+    "mean_reversion": 0.2
+  },
+  "hide_low_r_in_dashboard": false
+}

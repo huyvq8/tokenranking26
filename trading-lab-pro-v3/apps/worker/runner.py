@@ -1,12 +1,15 @@
 import logging
 import sys
+import time
 from pathlib import Path
 
 root = Path(__file__).resolve().parent.parent.parent
 if str(root) not in sys.path:
     sys.path.insert(0, str(root))
 
+from collections import Counter
 from datetime import date
+import uuid
 
 from apscheduler.schedulers.blocking import BlockingScheduler
 
@@ -17,23 +20,61 @@ setup_app_logging()
 logger = logging.getLogger(__name__)
 
 from sqlalchemy import select
-from core.db import SessionLocal, Base, engine
+from core.db import (
+    SessionLocal,
+    Base,
+    engine,
+    ensure_brain_v4_p1_trace_columns,
+    ensure_learning_artifact_governance_columns,
+    ensure_positions_thesis_columns,
+    ensure_trades_brain_cycle_id_column,
+    ensure_trades_decision_trace_id_column,
+    ensure_trades_risk_metadata_columns,
+)
 from core.portfolio.models import Portfolio, Position, Trade, DailySnapshot
+
+try:
+    import core.brain.models  # noqa: F401 — register Brain V4 tables before create_all
+    import core.brain.p2_models  # noqa: F401
+except ImportError:
+    pass
 from core.journal.models import JournalEntry
 from core.reporting.models import DailyReport
 from core.config import settings
 from core.execution import get_execution_backend
 from core.orchestration.cycle import SimulationCycle
+from core.observability.reject_reason_codes import normalize_entry_reject_reason_code_for_summary
+from core.observability.reject_classification import classify_entry_reject
 from core.reporting.service import DailyReportService
-from core.watchlist import get_watchlist
+from core.watchlist import get_effective_execution_watchlist, get_watchlist
 from core.signals.analysis import build_entry_analysis_from_dict, format_telegram_alert
 
 Base.metadata.create_all(bind=engine)
 try:
-    from core.db import ensure_journal_tp_sl_explanation_column, ensure_positions_hedge_column, ensure_journal_setup_hedge_columns
+    from core.db import (
+        ensure_journal_tp_sl_explanation_column,
+        ensure_positions_hedge_column,
+        ensure_positions_entry_regime_column,
+        ensure_positions_capital_bucket_column,
+        ensure_positions_initial_stop_loss_column,
+        ensure_trades_capital_bucket_column,
+        ensure_journal_capital_bucket_column,
+        ensure_journal_setup_hedge_columns,
+    )
     ensure_journal_tp_sl_explanation_column()
     ensure_positions_hedge_column()
+    ensure_positions_entry_regime_column()
+    ensure_positions_capital_bucket_column()
+    ensure_positions_initial_stop_loss_column()
+    ensure_trades_capital_bucket_column()
+    ensure_journal_capital_bucket_column()
     ensure_journal_setup_hedge_columns()
+    ensure_trades_brain_cycle_id_column()
+    ensure_trades_decision_trace_id_column()
+    ensure_trades_risk_metadata_columns()
+    ensure_brain_v4_p1_trace_columns()
+    ensure_positions_thesis_columns()
+    ensure_learning_artifact_governance_columns()
 except Exception:
     pass
 
@@ -84,7 +125,8 @@ def run_cycle_job():
     if not _run_cycle_backend_logged:
         _log_backend_once()
         _run_cycle_backend_logged = True
-    symbols = get_watchlist()
+    watchlist_ctx = get_effective_execution_watchlist()
+    symbols = list(watchlist_ctx.get("effective_watchlist") or [])
     if not symbols:
         print("[Cycle] Watchlist rong -> khong co symbol de quet. Them symbol trong Sidebar.")
     try:
@@ -102,6 +144,7 @@ def run_cycle_job():
                 pass
         with SessionLocal() as db:
             cycle = SimulationCycle()
+            brain_cycle_id = str(uuid.uuid4())
             cycle.check_sl_tp_and_close(db, "Paper Portfolio")
             # Khi đánh thật Binance: đồng bộ DB với sàn (vị thế đã đóng bởi TP/SL/Trailing trên sàn)
             if type(exec_backend).__name__ == "BinanceFuturesExecutor":
@@ -118,11 +161,28 @@ def run_cycle_job():
                         port.cash_usd = round(bal, 2)
                         # v6: đồng bộ capital_usd với balance khả dụng — RiskEngine + scale-in dùng cùng nguồn vốn thật
                         port.capital_usd = round(bal, 2)
+            brain_ctx = None
+            try:
+                from core.brain.context import build_brain_v4_tick_context
+
+                brain_ctx = build_brain_v4_tick_context(
+                    db,
+                    portfolio_name="Paper Portfolio",
+                    symbols=symbols,
+                    brain_cycle_id=brain_cycle_id,
+                )
+            except Exception:
+                brain_ctx = None
             # Đánh giá từng vị thế hiện tại: cần đóng? cần update TP/SL? hay giữ? — rồi thực hiện và log
-            position_actions = cycle.review_positions_and_act(db, "Paper Portfolio")
+            position_actions = cycle.review_positions_and_act(
+                db,
+                "Paper Portfolio",
+                brain_v4_ctx=brain_ctx,
+                brain_cycle_id=brain_cycle_id,
+            )
             for pa in position_actions:
                 print(f"[Cycle] Vi the {pa['symbol']} ({pa['side']}): {pa['action']} — {pa['reason']}")
-            result = cycle.run(db, "Paper Portfolio", symbols)
+            result = cycle.run(db, "Paper Portfolio", symbols, brain_v4_ctx=brain_ctx)
             db.commit()
         opened = {p["symbol"] for p in result.get("opened_positions") or []}
         signals_fired = result.get("signals_fired") or []
@@ -140,9 +200,116 @@ def run_cycle_job():
             extra = f" | daily_R={dr} daily_PnL_usd={du}"
         if rc is not None:
             extra += f" risk_capital={rc}"
-        cycle_summary = f"[Cycle] symbols={result.get('symbols', 0)} | tin_hieu={n_signals} | mo_lenh={n_opened} | tu_choi={n_rejected}{extra}"
+        effective_symbols = list(watchlist_ctx.get("effective_watchlist") or [])
+        reasons_by_symbol: dict[str, set[str]] = {}
+        for r in rejected:
+            sym = str(r.get("symbol") or "").strip().upper() or "UNKNOWN"
+            code = normalize_entry_reject_reason_code_for_summary(r)
+            reasons_by_symbol.setdefault(sym, set()).add(code)
+        reject_reason_summary = ", ".join(
+            f"{sym}:{'|'.join(sorted(codes))}"
+            for sym, codes in sorted(reasons_by_symbol.items())
+        )
+        reject_suffix = f" [{reject_reason_summary}]" if reject_reason_summary else ""
+        _interval_s = max(5, int(getattr(settings, "cycle_interval_seconds", 10) or 10))
+        _cdur = result.get("cycle_duration_sec")
+        _dur_part = ""
+        if _cdur is not None:
+            _dur_part = f" | cycle_duration_sec={_cdur}"
+            try:
+                _cdur_f = float(_cdur)
+                if _cdur_f >= _interval_s * 0.85:
+                    _ow = (
+                        f"[Cycle] WARN cycle_duration_sec={_cdur_f} is >=85% of cycle_interval_seconds={_interval_s} "
+                        "(APScheduler max_instances=1 may skip the next tick)."
+                    )
+                    logger.warning(_ow)
+                    print(_ow)
+            except (TypeError, ValueError):
+                pass
+        cycle_summary = (
+            f"[Cycle] symbols={result.get('symbols', 0)}"
+            f" | manual_watchlist_count={watchlist_ctx.get('manual_watchlist_count', 0)}"
+            f" | dynamic_shortlist_count={watchlist_ctx.get('dynamic_shortlist_count', 0)}"
+            f" | effective_execution_watchlist_count={watchlist_ctx.get('effective_execution_watchlist_count', 0)}"
+            f" | effective_execution_symbols={','.join(effective_symbols)}"
+            f" | tin_hieu={n_signals} | mo_lenh={n_opened} | tu_choi={n_rejected}{reject_suffix}{extra}{_dur_part}"
+        )
         logger.info(cycle_summary)
         print(cycle_summary)
+        _scope = result.get("strategy_scope_in_cycle") or []
+        _eval_cand = result.get("evaluated_candidate_symbols") or []
+        _rows_after_filter = result.get("candidate_rows_after_strategy_filter")
+        _sig_syms = result.get("signals_fired_symbols") or []
+        _opened_syms = result.get("opened_symbols") or []
+        _opened_positions = result.get("opened_positions") or []
+        _eff_rows = []
+        for _op in _opened_positions:
+            _ratio = _op.get("risk_efficiency_ratio")
+            if isinstance(_ratio, (int, float)):
+                _eff_rows.append((str(_op.get("symbol") or ""), float(_ratio)))
+        _eff_avg = (sum(v for _, v in _eff_rows) / len(_eff_rows)) if _eff_rows else None
+        _eff_sample = ",".join(f"{sym}:{round(val * 100, 1)}%" for sym, val in _eff_rows[:5]) if _eff_rows else "none"
+        _rej_bucket_count = 0
+        _rej_sizing_count = 0
+        for _r in rejected:
+            _rc = normalize_entry_reject_reason_code_for_summary(_r)
+            _b = classify_entry_reject(_rc)
+            if _b == "policy_reject":
+                _rej_bucket_count += 1
+            elif _b == "sizing_reject":
+                _rej_sizing_count += 1
+        _us_scope = ""
+        _us_single = ""
+        try:
+            from core.universe.service import read_universe_snapshot
+
+            _snap_log = read_universe_snapshot()
+            if _snap_log:
+                _u = _snap_log.get("universe_summary") or {}
+                _us_scope = str(_u.get("runtime_strategy_scope_mode") or "")
+                _us_single = str(_u.get("single_strategy_mode_active", ""))
+        except Exception:
+            pass
+        exec_diag = (
+            f"[Cycle][exec_diag] strategy_scope_in_cycle={_scope}"
+            f" | evaluated_candidate_symbols={_eval_cand}"
+            f" | candidate_rows_after_strategy_filter={_rows_after_filter}"
+            f" | signals_fired_symbols={_sig_syms}"
+            f" | rejected_symbols_with_reasons={reject_reason_summary or 'none'}"
+            f" | opened_symbols={_opened_syms}"
+            f" | opened_risk_efficiency_avg={round(_eff_avg * 100, 1) if _eff_avg is not None else 'n/a'}%"
+            f" | opened_risk_efficiency_sample={_eff_sample}"
+            f" | rejected_bucket_count={_rej_bucket_count}"
+            f" | rejected_sizing_count={_rej_sizing_count}"
+            f" | universe_runtime_strategy_scope={_us_scope or 'n/a'}"
+            f" | universe_single_strategy_mode_active={_us_single or 'n/a'}"
+        )
+        logger.info(exec_diag)
+        print(exec_diag)
+        try:
+            from core.universe.config_load import load_universe_config
+            from core.universe.acceptance_metrics import append_cycle_acceptance_event
+            from core.universe.service import read_universe_snapshot
+
+            if bool(load_universe_config().get("acceptance_events_enabled", True)):
+                _rej_ctr: Counter[str] = Counter()
+                for _r in rejected:
+                    _rej_ctr[normalize_entry_reject_reason_code_for_summary(_r)] += 1
+                _snap_a = read_universe_snapshot() or {}
+                _dyn = set(_snap_a.get("dynamic_symbols") or [])
+                _opened_syms_list = [str(p.get("symbol") or "").strip().upper() for p in result.get("opened_positions") or []]
+                _dyn_open = [s for s in _opened_syms_list if s in _dyn]
+                append_cycle_acceptance_event(
+                    signals_fired_n=n_signals,
+                    opened_n=n_opened,
+                    reject_reasons=dict(_rej_ctr.most_common(25)),
+                    universe_snapshot_stale=bool(watchlist_ctx.get("universe_snapshot_stale")),
+                    dynamic_entry_opened=_dyn_open,
+                    universe_v9=bool(watchlist_ctx.get("universe_v9")),
+                )
+        except Exception:
+            logger.exception("acceptance cycle_tick append failed")
         if skipped_already_open:
             # Gộp theo symbol để tránh spam: 1 dòng/symbol/cycle (vd. "SIREN: da co 1/1 vi the, bo qua 2 tin hieu (trend_following, breakout_momentum)")
             by_symbol = {}
@@ -170,7 +337,13 @@ def run_cycle_job():
             try:
                 from core.rejected_signals_log import log_rejected
                 for r in rejected:
-                    log_rejected(r.get("symbol", ""), r.get("strategy_name", ""), r.get("reason", ""))
+                    log_rejected(
+                        r.get("symbol", ""),
+                        r.get("strategy_name", ""),
+                        r.get("reason", ""),
+                        reason_code=r.get("reason_code"),
+                        meta=r.get("meta"),
+                    )
             except Exception:
                 pass
             for r in rejected:
@@ -179,6 +352,13 @@ def run_cycle_job():
         elif signals_fired and len(opened) == 0:
             print(f"[Cycle] Co {len(signals_fired)} tin hieu nhung khong mo lenh (co the do loi khi dat lenh - xem log tren).")
         for sig in signals_fired:
+            try:
+                from core.observability.telegram_signal_dedupe import should_send_signal_telegram
+
+                if not should_send_signal_telegram(sig):
+                    continue
+            except Exception:
+                pass
             analysis = build_entry_analysis_from_dict(sig)
             msg = format_telegram_alert(analysis)
             if sig["symbol"] in opened:
@@ -344,6 +524,46 @@ def auto_situation_job():
     # Không gửi Telegram thì vẫn chạy phân tích (kết quả có thể lưu/ghi log sau nếu cần)
 
 
+_universe_last_refresh_monotonic = 0.0
+
+
+@scheduler.scheduled_job("interval", seconds=60)
+def universe_refresh_job():
+    """Universe v9: tick 60s, thực refresh theo ``refresh_seconds`` trong config."""
+    global _universe_last_refresh_monotonic
+    try:
+        from core.universe.config_load import load_universe_config, universe_engine_enabled
+        from core.universe.service import refresh_universe_if_enabled
+
+        if not universe_engine_enabled():
+            return
+        need = max(30, int(load_universe_config().get("refresh_seconds") or 180))
+        now = time.monotonic()
+        if now - _universe_last_refresh_monotonic < need:
+            return
+        refresh_universe_if_enabled()
+        _universe_last_refresh_monotonic = now
+    except Exception:
+        logger.exception("universe_refresh_job")
+
+
+def _bootstrap_universe_snapshot_if_needed() -> None:
+    global _universe_last_refresh_monotonic
+    try:
+        from core.universe.config_load import universe_engine_enabled
+        from core.universe.service import read_universe_snapshot, refresh_universe_if_enabled, snapshot_execution_ok
+
+        if not universe_engine_enabled():
+            return
+        if snapshot_execution_ok(read_universe_snapshot()):
+            _universe_last_refresh_monotonic = time.monotonic()
+            return
+        refresh_universe_if_enabled()
+        _universe_last_refresh_monotonic = time.monotonic()
+    except Exception:
+        logger.exception("universe bootstrap")
+
+
 @scheduler.scheduled_job("cron", hour=23, minute=55)
 def daily_report_job():
     from core.config import settings
@@ -360,4 +580,5 @@ def daily_report_job():
 
 
 if __name__ == "__main__":
+    _bootstrap_universe_snapshot_if_needed()
     scheduler.start()
