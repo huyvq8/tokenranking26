@@ -1045,6 +1045,190 @@ with SessionLocal() as db:
     except Exception as _rs_e:
         st.caption(f"Reject summary: {_rs_e}")
 
+    st.subheader("Re-entry analytics (Adaptive Gate v1)")
+    st.caption(
+        "Từ `decision_log.jsonl`: phân phối quyết định gate, cooldown base vs effective, breakdown strategy/symbol. "
+        "Win rate **allow_strict** cần `open_trade_id` trên `entry_opened` (deploy mới) + DB. Replay forward: long-only, 1h klines."
+    )
+    try:
+        from core.observability.reentry_analytics import (
+            aggregate_reentry_metrics,
+            build_reentry_report,
+            filter_rows_by_window,
+            load_decision_log_rows,
+            reentry_raw_log_table,
+            row_has_reentry_fields,
+        )
+
+        _re_rows = load_decision_log_rows()
+        _pid0 = portfolios[0].id if portfolios else None
+        _re_24 = aggregate_reentry_metrics(_re_rows, hours=24)
+        _re_7d = aggregate_reentry_metrics(_re_rows, hours=24 * 7)
+        _rep24 = build_reentry_report(hours=24, rows=_re_rows, db=db, portfolio_id=_pid0)
+        _assess = _rep24.get("adaptive_reentry_assessment") or {}
+        _ver = str(_assess.get("adaptive_reentry_assessment") or "insufficient_sample")
+        _conf = str(_assess.get("confidence") or "")
+        st.markdown("**Kết luận vận hành (24h)**")
+        _assess_body = f"**{_ver}** ({_conf})" if _conf else f"**{_ver}**"
+        if _ver == "healthy":
+            st.success(_assess_body)
+        elif _ver in ("too_strict", "too_loose"):
+            st.warning(_assess_body)
+        else:
+            st.info(_assess_body)
+        for _ln in _assess.get("reasons") or []:
+            st.caption(_ln)
+        with st.expander("Chi tiết inputs đánh giá", expanded=False):
+            st.json(_assess.get("inputs_used") or {})
+
+        _fam = _rep24.get("by_strategy_family") or {}
+        _fam_rows = []
+        for _sk, _fv in _fam.items():
+            if not isinstance(_fv, dict):
+                continue
+            _fa = _fv.get("adaptive_reentry_assessment") or {}
+            _agg = _fv.get("aggregate") or {}
+            _sp = _fv.get("strict_performance") or {}
+            _fam_rows.append(
+                {
+                    "family": _fv.get("label"),
+                    "strategy_name": _sk,
+                    "verdict": _fa.get("adaptive_reentry_assessment"),
+                    "confidence": _fa.get("confidence"),
+                    "reentry_events": _agg.get("reentry_annotated_events"),
+                    "allow_strict_closed": (
+                        int(_sp.get("allow_strict_win") or 0)
+                        + int(_sp.get("allow_strict_loss") or 0)
+                        + int(_sp.get("allow_strict_be") or 0)
+                    ),
+                    "strict_win_rate": _sp.get("allow_strict_win_rate"),
+                }
+            )
+        if _fam_rows:
+            st.markdown("**Theo strategy (MR / trend / breakout / sweep)**")
+            st.dataframe(pd.DataFrame(_fam_rows), width="stretch")
+            with st.expander("Gợi ý chi tiết theo từng strategy", expanded=False):
+                for _sk, _fv in _fam.items():
+                    if not isinstance(_fv, dict):
+                        continue
+                    _fa = _fv.get("adaptive_reentry_assessment") or {}
+                    st.markdown(f"**{_fv.get('label')}** (`{_sk}`) → `{_fa.get('adaptive_reentry_assessment')}`")
+                    for _r in _fa.get("reasons") or []:
+                        st.caption(_r)
+                    st.json(
+                        {
+                            "decision_distribution": (_fv.get("aggregate") or {}).get("decision_distribution"),
+                            "strict_performance": _fv.get("strict_performance"),
+                            "forward_replay": _fv.get("forward_replay"),
+                        }
+                    )
+
+        ra1, ra2, ra3 = st.columns(3)
+        with ra1:
+            st.metric("Sự kiện có re-entry fields (24h)", int(_re_24.get("reentry_annotated_events") or 0))
+        with ra2:
+            st.metric("Sự kiện có re-entry fields (7d)", int(_re_7d.get("reentry_annotated_events") or 0))
+        with ra3:
+            _dd = _re_24.get("decision_distribution") or {}
+            st.metric("allow_strict (24h, log)", int(_dd.get("allow_strict", 0)))
+
+        st.markdown("**§A — Phân phối quyết định**")
+        c24, c7 = st.columns(2)
+        with c24:
+            st.caption("24h")
+            st.json(_re_24.get("decision_distribution") or {})
+        with c7:
+            st.caption("7d")
+            st.json(_re_7d.get("decision_distribution") or {})
+
+        st.markdown("**§A — Strict & cooldown**")
+        _strict = _rep24.get("strict_performance") or {}
+        sb1, sb2, sb3 = st.columns(3)
+        sb1.metric("allow_strict_total (24h)", int((_strict or {}).get("allow_strict_total") or 0))
+        wr = (_strict or {}).get("allow_strict_win_rate")
+        sb2.metric("allow_strict_win_rate", f"{float(wr):.2%}" if wr is not None else "—")
+        sb3.metric("pending / no trade_id", int((_strict or {}).get("allow_strict_pending_or_no_trade_id") or 0))
+        st.json(
+            {
+                "24h": _re_24.get("cooldown_stats") or {},
+                "7d": _re_7d.get("cooldown_stats") or {},
+            }
+        )
+
+        _do_re_replay = st.checkbox(
+            "Chạy forward replay (block + long, Binance 1h, tối đa 40)",
+            value=False,
+            key="reentry_forward_replay",
+        )
+        if _do_re_replay:
+            try:
+                from core.market_data.client import get_klines_1h
+
+                _fr = build_reentry_report(
+                    hours=24,
+                    rows=_re_rows,
+                    db=db,
+                    portfolio_id=_pid0,
+                    fetch_klines=lambda sym, lim: get_klines_1h(sym, limit=lim),
+                    replay_max=40,
+                )
+                st.markdown("**Kết luận sau replay**")
+                _a2 = _fr.get("adaptive_reentry_assessment") or {}
+                st.json(_a2)
+                st.json(
+                    {
+                        "missed_continuation_rate": _fr.get("missed_continuation_rate"),
+                        "revenge_prevention_rate": _fr.get("revenge_prevention_rate"),
+                        "forward_replay": _fr.get("forward_replay"),
+                    }
+                )
+                with st.expander("by_strategy_family (đã replay)", expanded=False):
+                    st.json(_fr.get("by_strategy_family") or {})
+            except Exception as _re_pl_e:
+                st.caption(f"Replay: {_re_pl_e}")
+        else:
+            st.caption("Bật checkbox để ước lượng missed_continuation / revenge_prevention (24h, block decisions).")
+
+        st.markdown("**§B — Histogram cooldown effective (24h)**")
+        _eff: list[float] = []
+        for r in filter_rows_by_window(_re_rows, hours=24):
+            pl = r.get("payload") if isinstance(r.get("payload"), dict) else {}
+            if not row_has_reentry_fields(r):
+                continue
+            v = pl.get("cooldown_effective_seconds")
+            if v is not None:
+                try:
+                    _eff.append(float(v))
+                except (TypeError, ValueError):
+                    pass
+        if len(_eff) >= 3:
+            s = pd.Series(_eff, name="cooldown_effective_s")
+            try:
+                bins = min(10, max(3, len(set(_eff))))
+                hist = pd.cut(s, bins=bins).value_counts().sort_index()
+                st.bar_chart(hist.astype(float))
+            except Exception:
+                st.bar_chart(s.value_counts().sort_index().head(20))
+        else:
+            st.caption("Chưa đủ mẫu cooldown_effective_seconds trong 24h.")
+
+        st.markdown("**§C — Strategy / symbol / exit reason (24h)**")
+        t1, t2 = st.columns(2)
+        with t1:
+            st.json({"by_strategy": _re_24.get("by_strategy") or {}})
+        with t2:
+            st.json(
+                {
+                    "top_symbols": _re_24.get("top_symbols") or [],
+                    "by_previous_exit_reason": _re_24.get("by_previous_exit_reason") or {},
+                }
+            )
+
+        with st.expander("§D — Raw log (re-entry fields, 24h)", expanded=False):
+            st.dataframe(pd.DataFrame(reentry_raw_log_table(_re_rows, hours=24, max_rows=100)), width="stretch")
+    except Exception as _re_dash_e:
+        st.caption(f"Re-entry analytics: {_re_dash_e}")
+
     st.subheader("MR filter — decision-grade analytics")
     try:
         from core.observability.mr_entry_analytics import (

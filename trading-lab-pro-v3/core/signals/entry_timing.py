@@ -8,7 +8,10 @@ import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from sqlalchemy.orm import Session
 
 _ROOT = Path(__file__).resolve().parent.parent.parent
 
@@ -122,6 +125,11 @@ def evaluate_entry_timing(
     price_now: float,
     klines_1h: list,
     cfg: dict | None = None,
+    db: "Session | None" = None,
+    portfolio_id: int | None = None,
+    signal: Any | None = None,
+    current_regime: str | None = None,
+    volume_24h: float | None = None,
 ) -> EntryTimingResult:
     """
     Return ok=True if entry is allowed. reason_code empty when ok.
@@ -134,21 +142,117 @@ def evaluate_entry_timing(
     sym_u = (symbol or "").strip().upper()
     cd = cfg.get("cooldown") or {}
     if cd.get("enabled", True):
-        sec = float(cd.get("seconds_between_entries_per_symbol", 900) or 900)
-        last = get_last_entry_utc(sym_u, cfg)
-        if last is not None:
-            now = datetime.now(timezone.utc)
-            if last.tzinfo is None:
-                last = last.replace(tzinfo=timezone.utc)
-            delta = (now - last).total_seconds()
-            details["cooldown_seconds_remaining"] = max(0.0, sec - delta)
-            if delta < sec:
-                return EntryTimingResult(
-                    False,
-                    "ENTRY_COOLDOWN",
-                    f"Symbol cooldown active ({int(sec)}s); {int(sec - delta)}s remaining.",
-                    details,
-                )
+        base_sec = float(cd.get("seconds_between_entries_per_symbol", 900) or 900)
+        sec = base_sec
+        now = datetime.now(timezone.utc)
+        reentry_payload: dict[str, Any] = {}
+        arc: dict[str, Any] = {}
+        try:
+            from core.risk.adaptive_reentry_gate import (
+                build_current_context,
+                build_new_signal_dict,
+                evaluate_reentry,
+                fetch_previous_trade_for_reentry,
+                load_adaptive_reentry_config,
+            )
+            from core.risk.trade_r_metrics import planned_r_multiple
+
+            arc = load_adaptive_reentry_config()
+            if (
+                bool(arc.get("adaptive_reentry_enabled", False))
+                and db is not None
+                and portfolio_id is not None
+                and signal is not None
+            ):
+                prev = fetch_previous_trade_for_reentry(db, int(portfolio_id), sym_u, strategy_name)
+                ctx = build_current_context(current_regime, klines_1h, volume_24h)
+                pr = planned_r_multiple(signal)
+                new_sig = build_new_signal_dict(signal, pr)
+                if prev and prev.get("exit_timestamp"):
+                    out = evaluate_reentry(
+                        sym_u,
+                        strategy_name,
+                        side,
+                        prev,
+                        ctx,
+                        new_sig,
+                        arc,
+                    )
+                    sec = float(out.get("cooldown_effective_seconds") or base_sec)
+                    exit_dt = _parse_ts(str(prev.get("exit_timestamp") or ""))
+                    if exit_dt:
+                        if exit_dt.tzinfo is None:
+                            exit_dt = exit_dt.replace(tzinfo=timezone.utc)
+                        delta = (now - exit_dt).total_seconds()
+                    else:
+                        delta = 1e12
+                    reentry_payload = {
+                        "reentry_decision": out.get("decision"),
+                        "reentry_reason_code": out.get("reason_code"),
+                        "cooldown_base_seconds": int(base_sec),
+                        "cooldown_effective_seconds": int(sec),
+                        "time_since_last_exit_seconds": round(delta, 2),
+                        "reentry_override_applied": True,
+                        "previous_trade_exit_reason": prev.get("exit_reason"),
+                        "previous_trade_realized_r": prev.get("realized_r"),
+                        "reentry_details": out.get("details"),
+                    }
+                    details.update(reentry_payload)
+                    details["cooldown_seconds_remaining"] = max(0.0, sec - delta)
+                    if delta < sec:
+                        dec = str(out.get("decision") or "")
+                        if dec == "allow_strict":
+                            strict_sc = float(arc.get("strict_min_signal_score", 0.72) or 0.72)
+                            strict_pr = float(arc.get("strict_min_planned_r", 0.45) or 0.45)
+                            bonus = float(arc.get("strict_planned_r_bonus", 0.08) or 0.08)
+                            sc_ok = float(new_sig.get("signal_score") or 0) >= strict_sc
+                            pr_ok = True
+                            if pr is not None:
+                                pr_ok = float(pr) >= strict_pr + bonus
+                            elif new_sig.get("planned_r") is not None:
+                                pr_ok = float(new_sig["planned_r"]) >= strict_pr + bonus
+                            if sc_ok and pr_ok:
+                                details["reentry_strict_bypass"] = True
+                            else:
+                                details["adaptive_reentry_strict_failed"] = {
+                                    "need_signal_score": strict_sc,
+                                    "need_planned_r": strict_pr + bonus,
+                                    "had_signal_score": new_sig.get("signal_score"),
+                                    "had_planned_r": pr,
+                                }
+                                return EntryTimingResult(
+                                    False,
+                                    "ADAPTIVE_REENTRY_STRICT_FAIL",
+                                    "Adaptive re-entry: allow_strict — signal/planned R below tightened threshold.",
+                                    details,
+                                )
+                        else:
+                            return EntryTimingResult(
+                                False,
+                                "ENTRY_COOLDOWN",
+                                f"Re-entry cooldown ({int(sec)}s eff, {out.get('reason_code')}); "
+                                f"{max(0, int(sec - delta))}s remaining.",
+                                details,
+                            )
+                # No prior close for this symbol+strategy: legacy clock from last open
+        except Exception:
+            sec = base_sec
+            reentry_payload = {}
+
+        if not reentry_payload.get("reentry_override_applied"):
+            last = get_last_entry_utc(sym_u, cfg)
+            if last is not None:
+                if last.tzinfo is None:
+                    last = last.replace(tzinfo=timezone.utc)
+                delta_o = (now - last).total_seconds()
+                details["cooldown_seconds_remaining"] = max(0.0, sec - delta_o)
+                if delta_o < sec:
+                    return EntryTimingResult(
+                        False,
+                        "ENTRY_COOLDOWN",
+                        f"Symbol cooldown active ({int(sec)}s); {int(sec - delta_o)}s remaining.",
+                        details,
+                    )
 
     apply_to = set(cfg.get("apply_to_strategies") or [])
     if apply_to and strategy_name not in apply_to:

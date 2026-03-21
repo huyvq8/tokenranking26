@@ -277,6 +277,16 @@ def _native_signal_log_slice(signal: StrategySignal) -> dict:
     }
 
 
+def _attach_reentry_timing_to_open_payload(payload: dict, meta: dict | None) -> None:
+    if not meta:
+        return
+    for k, v in meta.items():
+        if v is None:
+            continue
+        if k.startswith(("reentry_", "cooldown_", "previous_trade_")) or k == "time_since_last_exit_seconds":
+            payload[k] = v
+
+
 def _decision_candle_id_1h(klines: list | None) -> str | None:
     """Dedupe key: last closed 1h bar open time (ms) from Binance-style kline rows."""
     if not klines:
@@ -300,10 +310,12 @@ def _apply_entry_edge_pipeline(
     combo_cfg: dict,
     current_regime: str | None = None,
     volume_24h: float | None = None,
-) -> tuple[bool, dict | None, float, dict]:
+    db: Session | None = None,
+    portfolio_id: int | None = None,
+) -> tuple[bool, dict | None, float, dict, dict]:
     """
     Combo → entry context gates (native + recent + pullback) → entry timing → ATR/cap SL-TP adjust.
-    Returns (ok, rejected_record_or_none, combo_multiplier, entry_timing_cfg).
+    Returns (ok, rejected_record_or_none, combo_multiplier, entry_timing_cfg, entry_timing_details).
     """
     cm = 1.0
     candle_id = _decision_candle_id_1h(klines_full or [])
@@ -338,7 +350,7 @@ def _apply_entry_edge_pipeline(
                 strategy_name=signal.strategy_name,
                 reason_code=rec["reason_code"],
             )
-            return False, rec, 0.0, {}
+            return False, rec, 0.0, {}, {}
 
     ctx_cfg = load_entry_context_gates_config()
     ctx_res = evaluate_entry_context_gates(
@@ -369,7 +381,7 @@ def _apply_entry_edge_pipeline(
             strategy_name=signal.strategy_name,
             reason_code=ctx_res.reason_code,
         )
-        return False, rec, cm, {}
+        return False, rec, cm, {}, {}
     maybe_log_context_pass(
         log_decision,
         symbol=symbol,
@@ -386,9 +398,22 @@ def _apply_entry_edge_pipeline(
         price_now=price_now,
         klines_1h=klines_full,
         cfg=eti_cfg,
+        db=db,
+        portfolio_id=portfolio_id,
+        signal=signal,
+        current_regime=current_regime,
+        volume_24h=volume_24h,
     )
     if not et.ok:
-        payload = {**et.details, "native_signal": _native_signal_log_slice(signal)}
+        _pr_et = planned_r_multiple(signal)
+        payload = {
+            **et.details,
+            "native_signal": _native_signal_log_slice(signal),
+            "entry_price": float(signal.entry_price) if getattr(signal, "entry_price", None) else None,
+            "stop_loss": getattr(signal, "stop_loss", None),
+            "take_profit": getattr(signal, "take_profit", None),
+            "planned_r_multiple": round(float(_pr_et), 4) if _pr_et is not None else None,
+        }
         if candle_id:
             payload["candle_id"] = candle_id
         rec = {
@@ -405,7 +430,7 @@ def _apply_entry_edge_pipeline(
             strategy_name=signal.strategy_name,
             reason_code=et.reason_code,
         )
-        return False, rec, cm, eti_cfg
+        return False, rec, cm, eti_cfg, {}
 
     sl_adj = eti_cfg.get("signal_levels") or {}
     if getattr(signal, "levels_from_structure", False):
@@ -442,7 +467,7 @@ def _apply_entry_edge_pipeline(
                 strategy_name=signal.strategy_name,
                 reason_code="SIGNAL_LEVELS_ATR_CAP",
             )
-    return True, None, cm, eti_cfg
+    return True, None, cm, eti_cfg, dict(et.details)
 
 
 def _log_scale_in_rejected(symbol: str, side: str, reason: str, position: Position, si_flat: dict) -> None:
@@ -997,7 +1022,7 @@ class SimulationCycle:
                                 continue
                     except Exception:
                         pass
-                ok_edge, edge_reject, entry_combo_mult, eti_cfg_used = _apply_entry_edge_pipeline(
+                ok_edge, edge_reject, entry_combo_mult, eti_cfg_used, et_timing_meta = _apply_entry_edge_pipeline(
                     signal,
                     symbol=symbol,
                     price_now=quote.price,
@@ -1006,6 +1031,8 @@ class SimulationCycle:
                     combo_cfg=combo_cfg,
                     current_regime=regime,
                     volume_24h=float(getattr(quote, "volume_24h", 0) or 0) or None,
+                    db=db,
+                    portfolio_id=portfolio.id,
                 )
                 if not ok_edge:
                     rejected_signals.append(edge_reject)
@@ -1902,6 +1929,9 @@ class SimulationCycle:
                         under_risk_meta=_under_risk_meta,
                     )
                 )
+                _attach_reentry_timing_to_open_payload(_opened_payload, et_timing_meta)
+                if open_trade and getattr(open_trade, "id", None):
+                    _opened_payload["open_trade_id"] = int(open_trade.id)
                 log_decision(
                     "entry_opened",
                     _opened_payload,
@@ -2014,7 +2044,7 @@ class SimulationCycle:
                                             )
                                             continue
                                         apply_tp_profile_to_signal(signal, bot_edge.tp_profile, bot_edge_cfg)
-                                    ok_edge_s, edge_reject_s, entry_combo_mult_s, eti_cfg_short = _apply_entry_edge_pipeline(
+                                    ok_edge_s, edge_reject_s, entry_combo_mult_s, eti_cfg_short, et_timing_meta_s = _apply_entry_edge_pipeline(
                                         signal,
                                         symbol=symbol,
                                         price_now=quote.price,
@@ -2023,6 +2053,8 @@ class SimulationCycle:
                                         combo_cfg=combo_cfg,
                                         current_regime=regime,
                                         volume_24h=float(getattr(quote, "volume_24h", 0) or 0) or None,
+                                        db=db,
+                                        portfolio_id=portfolio.id,
                                     )
                                     if not ok_edge_s:
                                         rejected_signals.append(edge_reject_s)
@@ -2475,6 +2507,9 @@ class SimulationCycle:
                                                                 under_risk_meta=_under_risk_meta_s,
                                                             )
                                                         )
+                                                        _attach_reentry_timing_to_open_payload(_opened_short, et_timing_meta_s)
+                                                        if open_trade and getattr(open_trade, "id", None):
+                                                            _opened_short["open_trade_id"] = int(open_trade.id)
                                                         log_decision(
                                                             "entry_opened",
                                                             _opened_short,
