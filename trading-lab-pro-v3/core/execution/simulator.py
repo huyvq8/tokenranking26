@@ -11,7 +11,7 @@ from core.portfolio.models import Portfolio, Position, Trade
 from core.portfolio.capital_split import normalize_bucket
 from core.profit.thesis_profiles import apply_thesis_fields_to_position
 from core.risk.daily_r import MIN_RISK_USD_FOR_R_AGGREGATION
-from core.risk.execution_kpi import copy_execution_kpi_open_to_close
+from core.risk.execution_kpi import copy_execution_kpi_open_to_close, merge_exit_outcome_into_close_kpi
 from core.risk.trade_r_metrics import attach_open_trade_risk_fields, infer_close_source_from_note
 from core.strategies.base import StrategySignal
 
@@ -146,6 +146,13 @@ class PaperExecutionSimulator:
             capital_bucket=bclose,
         )
         copy_execution_kpi_open_to_close(trade, open_trade)
+        merge_exit_outcome_into_close_kpi(
+            trade,
+            position=position,
+            exit_price=exit_price,
+            note=note,
+            close_source=cs,
+        )
         db.add(trade)
         db.flush()
         return trade

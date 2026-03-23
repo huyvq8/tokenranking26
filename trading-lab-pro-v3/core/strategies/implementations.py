@@ -21,7 +21,7 @@ class TrendFollowingStrategy(BaseStrategy):
     name = "trend_following"
 
     def evaluate(self, symbol, price, change_24h, volume_24h, regime, klines_1h=None):
-        if regime != "high_momentum" or change_24h <= 3:
+        if regime != "high_momentum" or change_24h <= 2:
             return None
         klines = klines_1h or []
         if len(klines) >= 15:
@@ -171,7 +171,7 @@ class MeanReversionStrategy(BaseStrategy):
 
     def evaluate(self, symbol, price, change_24h, volume_24h, regime, klines_1h=None):
         # risk_off: chỉ xét MR khi oversold sâu hơn — tránh bắt dao rơi khi chưa có nhịp hồi (gate chi tiết ở cycle).
-        oversold_line = -9.0 if (regime or "").strip().lower() == "risk_off" else -6.0
+        oversold_line = -9.0 if (regime or "").strip().lower() == "risk_off" else -4.0
         if change_24h >= oversold_line:
             return None
         klines = klines_1h or []

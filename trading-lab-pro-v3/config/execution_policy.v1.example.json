@@ -3,8 +3,26 @@
   "enabled": false,
   "tier_thresholds": {
     "strong_min_confidence": 0.82,
-    "strong_min_effective_signal_score": 0.0,
-    "top_priority_min_advisory_score": 0.88
+    "strong_min_effective_signal_score": 0.76,
+    "top_priority_min_advisory_score": 0.88,
+    "strong": {
+      "global_min_confidence": 0.82,
+      "global_min_effective_signal_score": 0.76,
+      "by_strategy": {
+        "mean_reversion": { "min_confidence": 0.78, "min_effective_signal_score": 0.72 },
+        "trend_following": { "min_confidence": 0.8, "min_effective_signal_score": 0.76 },
+        "breakout_momentum": { "min_confidence": 0.81, "min_effective_signal_score": 0.77 },
+        "liquidity_sweep_reversal": { "min_confidence": 0.8, "min_effective_signal_score": 0.75 }
+      }
+    },
+    "top_priority": {
+      "min_advisory_score": 0.88,
+      "advisory_max_age_seconds": 0,
+      "require_advisory_match": true,
+      "allow_symbol_only_fallback": false,
+      "symbol_only_min_effective_signal_score": 0.85,
+      "symbol_only_min_opportunity_score": 0.86
+    }
   },
   "entry_confirmation": {
     "soft_pass_weak_body": {

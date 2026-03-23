@@ -59,6 +59,30 @@ def _eff_score_bucket_label(es: Any) -> str:
     return "gte_0.9"
 
 
+def _tier_resolver_hist_bucket_from_payload(pl: dict[str, Any]) -> str:
+    sb = pl.get("score_bucket")
+    if isinstance(sb, str) and sb.strip():
+        return sb.strip()
+    es = pl.get("effective_signal_score")
+    if es is None:
+        return "missing"
+    try:
+        v = float(es)
+    except (TypeError, ValueError):
+        return "missing"
+    if v < 0.50:
+        return "lt_0.50"
+    if v < 0.60:
+        return "0.50_0.60"
+    if v < 0.70:
+        return "0.60_0.70"
+    if v < 0.80:
+        return "0.70_0.80"
+    if v < 0.90:
+        return "0.80_0.90"
+    return "gte_0.90"
+
+
 def _norm_sym_exec(s: Any) -> str:
     return (str(s or "").strip().upper())
 
@@ -190,6 +214,27 @@ def build_execution_funnel_report(
     ranked_top_reject_stage_ct: Counter[str] = Counter()
     ranked_top_opened_n = 0
 
+    tier_resolver_eval_n = 0
+    tr_resolved_tier_ct: Counter[str] = Counter()
+    tr_denied_ct: Counter[str] = Counter()
+    tr_top_denied_ct: Counter[str] = Counter()
+    tr_strong_denied_ct: Counter[str] = Counter()
+    tr_score_hist_ct: Counter[str] = Counter()
+    tr_strategy_tier_ct: Counter[tuple[str, str]] = Counter()
+    tr_adv_tier_ct: Counter[tuple[str, str]] = Counter()
+    tr_conf_tier_ct: Counter[tuple[str, str]] = Counter()
+    tr_src_tier_ct: Counter[tuple[str, str]] = Counter()
+    tr_has_quality_n = 0
+    tr_missing_quality_n = 0
+    tr_funnel_advisory_seen_n = 0
+    tr_funnel_sym_strat_match_n = 0
+    tr_funnel_adv_score_pass_n = 0
+    tr_funnel_top_assigned_n = 0
+    tr_funnel_strong_eval_n = 0
+    tr_funnel_strong_assigned_n = 0
+    tr_funnel_strong_score_pass_n = 0
+    tr_funnel_strong_conf_pass_n = 0
+
     def _row_matches_advisory_best(row: dict[str, Any], ab: tuple[str | None, str | None]) -> bool:
         if not ab[0]:
             return False
@@ -267,7 +312,43 @@ def build_execution_funnel_report(
         elif ev == "execution_policy_activation":
             pl = r.get("payload") if isinstance(r.get("payload"), dict) else {}
             ph = str(pl.get("phase") or "")
-            if ph == "tier_resolved":
+            if ph == "tier_resolver_eval":
+                tier_resolver_eval_n += 1
+                _rt = str(pl.get("resolved_tier") or "unknown")
+                tr_resolved_tier_ct[_rt] += 1
+                _st_tr = str(r.get("strategy_name") or "").strip() or "unknown"
+                tr_strategy_tier_ct[(_st_tr, _rt)] += 1
+                _dr = pl.get("tier_resolver_denied_reason")
+                if _dr:
+                    tr_denied_ct[str(_dr)] += 1
+                _tdr = pl.get("top_priority_denied_reason")
+                if _tdr:
+                    tr_top_denied_ct[str(_tdr)] += 1
+                for _sx in pl.get("strong_denied_reasons") or []:
+                    if isinstance(_sx, str) and _sx.strip():
+                        tr_strong_denied_ct[_sx.strip()] += 1
+                tr_score_hist_ct[_tier_resolver_hist_bucket_from_payload(pl)] += 1
+                _ak = str(pl.get("advisory_match_kind") or "unknown").strip()
+                tr_adv_tier_ct[(_ak, _rt)] += 1
+                _cbk = str(pl.get("confidence_bucket") or "missing").strip()
+                tr_conf_tier_ct[(_cbk, _rt)] += 1
+                _ss_pl = pl.get("signal_source")
+                if _ss_pl:
+                    tr_src_tier_ct[(str(_ss_pl).strip(), _rt)] += 1
+                if pl.get("has_quality_score"):
+                    tr_has_quality_n += 1
+                else:
+                    tr_missing_quality_n += 1
+                tr_funnel_advisory_seen_n += int(pl.get("funnel_advisory_candidates_seen_n") or 0)
+                tr_funnel_sym_strat_match_n += int(pl.get("funnel_advisory_best_matched_signal_n") or 0)
+                tr_funnel_adv_score_pass_n += int(pl.get("funnel_advisory_best_score_pass_n") or 0)
+                tr_funnel_top_assigned_n += int(pl.get("funnel_top_priority_assigned_n") or 0)
+                if pl.get("funnel_strong_eval_seen"):
+                    tr_funnel_strong_eval_n += 1
+                tr_funnel_strong_assigned_n += int(pl.get("funnel_strong_assigned_n") or 0)
+                tr_funnel_strong_score_pass_n += int(pl.get("funnel_strong_score_pass_n") or 0)
+                tr_funnel_strong_conf_pass_n += int(pl.get("funnel_strong_confidence_pass_n") or 0)
+            elif ph == "tier_resolved":
                 _ttr = str(pl.get("tier") or "unknown")
                 tier_resolved_ct[_ttr] += 1
                 _st_r = str(r.get("strategy_name") or "").strip() or "unknown"
@@ -374,6 +455,31 @@ def build_execution_funnel_report(
     if reason_ct.get("ENTRY_WEAK_BODY", 0) > reason_ct.get("PRE_BRAIN_TRADABILITY_GUARD", 0) * 3:
         alerts.append("ENTRY_WEAK_BODY rất cao vs guard — cân nhắc nới confirmation hoặc bật execution_policy (soft-pass).")
 
+    if pol_en is True and tier_resolver_eval_n >= 30 and int(tr_resolved_tier_ct.get("strong", 0)) == 0:
+        alerts.append(
+            "Tier resolver: 0× strong trong cửa sổ — xem `tier_resolver_eval` + strong_denied_reasons vs `tier_thresholds.strong`."
+        )
+    if tier_resolver_eval_n >= 30:
+        _pct_n = 100.0 * float(tr_resolved_tier_ct.get("normal", 0)) / float(tier_resolver_eval_n)
+        if _pct_n >= 95.0:
+            alerts.append(
+                f"Tier resolver all-normal ~{_pct_n:.1f}% — kiểm tra advisory match, strong thresholds, strategy overrides."
+            )
+    if tr_funnel_advisory_seen_n >= 20 and int(tr_resolved_tier_ct.get("top_priority", 0)) == 0:
+        alerts.append(
+            "Advisory rows seen (tier_resolver) nhưng 0× top_priority — mismatch symbol/strategy, stale advisory, hoặc min_advisory_score cao."
+        )
+    _mid_score_n = sum(int(tr_score_hist_ct.get(b, 0)) for b in ("0.60_0.70", "0.70_0.80", "lt_0.50", "0.50_0.60"))
+    if (
+        tier_resolver_eval_n >= 30
+        and int(tr_strong_denied_ct.get("score_below_strong_threshold", 0))
+        > int(tr_strong_denied_ct.get("confidence_below_strong_threshold", 0)) * 2
+        and _mid_score_n > int(tier_resolver_eval_n * 0.5)
+    ):
+        alerts.append(
+            "Strong min effective score có thể cao hơn phân phối thực tế — đối chiếu score_distribution vs `tier_thresholds.strong`."
+        )
+
     suggestions: list[str] = [
         "Xem `config/execution_policy.v1.json` (`enabled: true`) để bật soft-pass / rescue có kiểm soát.",
         "Điều chỉnh `config/entry_timing.v1.json` (body_ratio, volume_spike) nếu chưa bật execution_policy.",
@@ -387,6 +493,61 @@ def build_execution_funnel_report(
         _ep_snap = execution_policy_config_snapshot()
     except Exception:
         _ep_snap = {"error": "execution_policy_config_snapshot_failed"}
+
+    _tier_hist_order = (
+        "lt_0.50",
+        "0.50_0.60",
+        "0.60_0.70",
+        "0.70_0.80",
+        "0.80_0.90",
+        "gte_0.90",
+        "missing",
+    )
+    tier_resolver_diagnostics: dict[str, Any] = {
+        "tier_resolver_input_coverage": {
+            "events_n": int(tier_resolver_eval_n),
+            "has_quality_score_n": int(tr_has_quality_n),
+            "missing_quality_score_n": int(tr_missing_quality_n),
+        },
+        "by_resolved_tier": [{"tier": k, "count": v} for k, v in tr_resolved_tier_ct.most_common()],
+        "tier_resolver_denied_by_reason": [{"reason": k, "count": v} for k, v in tr_denied_ct.most_common(40)],
+        "strong_denied_by_reason": [{"reason": k, "count": v} for k, v in tr_strong_denied_ct.most_common(40)],
+        "top_priority_denied_by_reason": [{"reason": k, "count": v} for k, v in tr_top_denied_ct.most_common(40)],
+        "score_distribution": [
+            {"bucket": b, "count": int(tr_score_hist_ct.get(b, 0))} for b in _tier_hist_order
+        ],
+        "cross_tab_strategy_x_resolved_tier": [
+            {"strategy": a, "resolved_tier": b, "count": n}
+            for (a, b), n in tr_strategy_tier_ct.most_common(120)
+        ],
+        "cross_tab_advisory_match_x_resolved_tier": [
+            {"advisory_match_kind": a, "resolved_tier": b, "count": n}
+            for (a, b), n in tr_adv_tier_ct.most_common(80)
+        ],
+        "cross_tab_confidence_bucket_x_resolved_tier": [
+            {"confidence_bucket": a, "resolved_tier": b, "count": n}
+            for (a, b), n in tr_conf_tier_ct.most_common(80)
+        ],
+        "cross_tab_signal_source_x_resolved_tier": [
+            {"signal_source": a, "resolved_tier": b, "count": n}
+            for (a, b), n in tr_src_tier_ct.most_common(80)
+        ],
+        "top_priority_eligibility_funnel": {
+            "advisory_candidates_seen_n": int(tr_funnel_advisory_seen_n),
+            "advisory_best_matched_signal_n": int(tr_funnel_sym_strat_match_n),
+            "advisory_best_score_pass_n": int(tr_funnel_adv_score_pass_n),
+            "top_priority_assigned_n": int(tr_funnel_top_assigned_n),
+        },
+        "strong_eligibility_funnel": {
+            "strong_eval_seen_n": int(tr_funnel_strong_eval_n),
+            "strong_score_pass_n": int(tr_funnel_strong_score_pass_n),
+            "strong_confidence_pass_n": int(tr_funnel_strong_conf_pass_n),
+            "strong_assigned_n": int(tr_funnel_strong_assigned_n),
+        },
+        "note_apply_opportunity_ranking": (
+            "Không đổi execution.apply_opportunity_ranking trong pass này; nếu bật, phạm vi symbol execution có thể thu hẹp theo execution_scope_top."
+        ),
+    }
 
     _tier_total = sum(tier_resolved_ct.values()) or 0
     _cd_pr_none_pct = (
@@ -636,6 +797,7 @@ def build_execution_funnel_report(
         "top_symbols_entry_cooldown": [{"symbol": k, "count": v} for k, v in entry_cd_symbol_ct.most_common(15)],
         "top_symbols_pre_brain_guard": [{"symbol": k, "count": v} for k, v in prebrain_symbol_ct.most_common(15)],
         "ordering_visibility": ordering_visibility,
+        "tier_resolver_diagnostics": tier_resolver_diagnostics,
         "soft_pass_eval": {
             "attempted_n": soft_eval_attempted,
             "applied_n": soft_eval_applied,

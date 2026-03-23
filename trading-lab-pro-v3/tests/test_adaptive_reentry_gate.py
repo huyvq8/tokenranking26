@@ -235,3 +235,24 @@ def test_evaluate_reentry_mean_reversion_high_score_shortens_cooldown():
     assert out["decision"] == "allow"
     assert out["reason_code"] == "REENTRY_MR_ADAPTIVE_SHORT_COOLDOWN"
     assert int(out["cooldown_effective_seconds"]) == 240
+    comps = (out.get("details") or {}).get("cooldown_components") or {}
+    assert int(comps.get("base") or 0) == 900
+    assert int(comps.get("final") or 0) == 240
+
+
+def test_evaluate_reentry_hard_cap_applied():
+    prev = {"exit_reason": "sl", "realized_r": -1.0, "hold_seconds": 120.0}
+    ctx = {"trend_strength": 0.2, "structure_state": "breakdown", "volatility_level": "high", "loss_streak": 1}
+    new_sig = {"signal_score": 0.1, "planned_r": 0.2, "direction": "long", "strategy": "mean_reversion"}
+    arc = {
+        "adaptive_reentry_enabled": True,
+        "base_cooldown_seconds": 900,
+        "min_cooldown_seconds": 45,
+        "max_cooldown_seconds": 1800,
+        "hard_cap_cooldown_seconds": 240,
+        "danger_cooldown_multiplier": 3.0,
+        "fast_sl_hold_seconds_max": 300,
+        "loss_streak_multiplier": 2.0,
+    }
+    out = evaluate_reentry("BTC", "mean_reversion", "long", prev, ctx, new_sig, arc)
+    assert int(out.get("cooldown_effective_seconds") or 0) <= 240

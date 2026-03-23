@@ -12,6 +12,7 @@ from core.system_v10.gate_taxonomy import (
     "code,group,stage",
     [
         ("BOT_EDGE_MIN_SCORE", "execution_safety", "BOT_EDGE"),
+        ("VOLATILITY_REDUCED_TOO_SMALL", "execution_safety", "POST_SIZING"),
         ("PRE_SIZING_BELOW_MIN_EXECUTABLE", "execution_safety", "TRADABILITY_FLOOR"),
         ("PRE_BRAIN_TRADABILITY_GUARD", "execution_safety", "TRADABILITY_FLOOR"),
         ("BELOW_EXCHANGE_MIN_NOTIONAL", "execution_safety", "SIZING_EXCHANGE"),

@@ -617,7 +617,9 @@ try:
         )
         _epa = _ef.get("execution_policy_activation_rollups") or {}
         _cd_fn = _epa.get("cooldown_funnel") or {}
-        if _epa.get("tier_resolved_counts") or _epa.get("soft_pass_eval", {}).get("attempted_n"):
+        _trd = _epa.get("tier_resolver_diagnostics") or {}
+        _trd_n = int((_trd.get("tier_resolver_input_coverage") or {}).get("events_n") or 0)
+        if _epa.get("tier_resolved_counts") or _epa.get("soft_pass_eval", {}).get("attempted_n") or _trd_n > 0:
             st.markdown("**Execution policy — activation diagnostics (24h, `execution_policy_activation`)**")
             _s = _epa.get("soft_pass_eval") or {}
             _c = _epa.get("cooldown_bypass_eval") or {}
@@ -660,6 +662,60 @@ try:
                     )
             with st.expander("Resolved execution_policy config (loader + file stat)", expanded=False):
                 st.json(_ef.get("execution_policy_resolved_config") or {})
+            if _trd_n > 0:
+                st.markdown("**Execution priority tier diagnostics (`phase=tier_resolver_eval`)**")
+                t1, t2, t3 = st.columns(3)
+                _by_t = {x.get("tier"): x.get("count", 0) for x in (_trd.get("by_resolved_tier") or [])}
+                t1.metric("Resolver events", _trd_n)
+                t2.metric("strong (resolver)", int(_by_t.get("strong") or 0))
+                t3.metric("top_priority (resolver)", int(_by_t.get("top_priority") or 0))
+                with st.expander("Tier resolver — histogram & funnels", expanded=False):
+                    st.caption("Score distribution (effective_signal_score @ resolver)")
+                    st.dataframe(pd.DataFrame(_trd.get("score_distribution") or []), hide_index=True, width="stretch")
+                    c1, c2 = st.columns(2)
+                    with c1:
+                        st.caption("Top-priority funnel")
+                        st.dataframe(
+                            pd.DataFrame(
+                                [{"metric": k, "value": v} for k, v in (_trd.get("top_priority_eligibility_funnel") or {}).items()]
+                            ),
+                            hide_index=True,
+                            width="stretch",
+                        )
+                    with c2:
+                        st.caption("Strong funnel")
+                        st.dataframe(
+                            pd.DataFrame(
+                                [{"metric": k, "value": v} for k, v in (_trd.get("strong_eligibility_funnel") or {}).items()]
+                            ),
+                            hide_index=True,
+                            width="stretch",
+                        )
+                    st.caption("Denied reasons (resolver / strong / top)")
+                    d1, d2, d3 = st.columns(3)
+                    with d1:
+                        st.dataframe(pd.DataFrame(_trd.get("tier_resolver_denied_by_reason") or []), hide_index=True, width="stretch")
+                    with d2:
+                        st.dataframe(pd.DataFrame(_trd.get("strong_denied_by_reason") or []), hide_index=True, width="stretch")
+                    with d3:
+                        st.dataframe(pd.DataFrame(_trd.get("top_priority_denied_by_reason") or []), hide_index=True, width="stretch")
+                    st.caption("Cross-tabs (strategy × tier, advisory_match × tier)")
+                    x1, x2 = st.columns(2)
+                    with x1:
+                        st.dataframe(
+                            pd.DataFrame(_trd.get("cross_tab_strategy_x_resolved_tier") or []),
+                            hide_index=True,
+                            width="stretch",
+                        )
+                    with x2:
+                        st.dataframe(
+                            pd.DataFrame(_trd.get("cross_tab_advisory_match_x_resolved_tier") or []),
+                            hide_index=True,
+                            width="stretch",
+                        )
+                    _nr = _trd.get("note_apply_opportunity_ranking")
+                    if _nr:
+                        st.caption(_nr)
         _dtab = _ef.get("execution_policy_diagnostic_tables") or {}
         if _dtab.get("tier_distribution"):
             st.markdown("**Execution policy — 6 bảng chẩn đoán (24h)**")

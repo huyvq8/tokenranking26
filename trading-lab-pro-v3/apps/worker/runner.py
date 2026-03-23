@@ -118,6 +118,38 @@ def _log_backend_once():
 
 
 _run_cycle_backend_logged = False
+_config_alignment_logged = False
+
+
+def _log_config_alignment_once() -> None:
+    """Một lần khi worker start: so sánh profit.active + overlay + profile với load_profit_config_resolved; ghi decision_log."""
+    global _config_alignment_logged
+    if _config_alignment_logged:
+        return
+    _config_alignment_logged = True
+    try:
+        from core.observability.worker_config_alignment import build_worker_config_alignment_report
+        from core.observability.decision_log import log_decision
+
+        rep = build_worker_config_alignment_report()
+        log_decision(
+            "worker_config_alignment",
+            rep,
+            reason_code="CONFIG_EFFECTIVE_VS_DISK",
+        )
+        v = rep.get("verification") or {}
+        logger.info(
+            "worker_config_alignment alignment_ok=%s subset_hash16=%s raw_file_mtime=%s",
+            v.get("alignment_ok"),
+            rep.get("hashes_subset_resolved_16"),
+            (rep.get("files") or {}).get("profit_active", {}).get("mtime_unix"),
+        )
+        if not v.get("alignment_ok"):
+            logger.error(
+                "worker_config_alignment FAILED — resolved merge differs from recomputed; check PROFIT_ACTIVE_OVERLAY / profile merge."
+            )
+    except Exception as e:
+        logger.warning("worker_config_alignment skipped: %s", e)
 
 
 # APScheduler max_instances=1: nếu cycle trước chưa xong (review + HTTP + AI) thì lần sau bị skip. Mặc định interval 15s (config); tăng thêm nếu vẫn skip thường xuyên.
@@ -126,6 +158,7 @@ def run_cycle_job():
     global _run_cycle_backend_logged
     if not _run_cycle_backend_logged:
         _log_backend_once()
+        _log_config_alignment_once()
         _run_cycle_backend_logged = True
     watchlist_ctx = get_effective_execution_watchlist()
     symbols = list(watchlist_ctx.get("effective_watchlist") or [])

@@ -78,7 +78,11 @@ def test_compute_bot_edge_defensive_on_daily_r(monkeypatch):
     assert d.allow_fast_bucket is False
 
 
-def test_effective_min_signal_score_per_strategy():
+def test_effective_min_signal_score_per_strategy(monkeypatch):
+    monkeypatch.setattr(
+        "core.observability.runtime_override_store.get_active_relaxed_min_signal_score",
+        lambda: None,
+    )
     cfg = {
         "bot_edge_min_by_mode": {
             "DEFENSIVE": {"default": 0.78, "mean_reversion": 0.62},
@@ -111,6 +115,32 @@ def test_effective_min_signal_score_per_strategy():
             mode_default_min=0.62,
         )
         == 0.62
+    )
+
+
+def test_effective_min_signal_score_by_regime(monkeypatch):
+    monkeypatch.setattr(
+        "core.observability.runtime_override_store.get_active_relaxed_min_signal_score",
+        lambda: None,
+    )
+    cfg = {
+        "bot_edge_min_by_mode": {
+            "DEFENSIVE": {
+                "default": 0.55,
+                "mean_reversion": 0.5,
+                "by_regime": {"balanced": 0.45},
+            }
+        }
+    }
+    assert (
+        effective_min_signal_score(
+            cfg,
+            selected_mode="DEFENSIVE",
+            strategy_name="trend_following",
+            mode_default_min=0.55,
+            regime="balanced",
+        )
+        == 0.45
     )
 
 

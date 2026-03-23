@@ -286,6 +286,8 @@ def _default_persist_path() -> Path:
 def persist_advisory_decision(payload: dict[str, Any], path: Path | None = None) -> bool:
     p = path or _default_persist_path()
     try:
+        if isinstance(payload, dict) and "persisted_at_unix" not in payload:
+            payload = {**payload, "persisted_at_unix": int(time.time())}
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_suffix(p.suffix + ".tmp")
         tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")

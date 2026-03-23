@@ -31,12 +31,21 @@
   },
   "bot_edge_min_by_mode": {
     "DEFENSIVE": {
-      "default": 0.55,
-      "mean_reversion": 0.51
+      "default": 0.45,
+      "mean_reversion": 0.45,
+      "by_regime": {
+        "balanced": 0.45,
+        "high_momentum": 0.48,
+        "risk_off": 0.48
+      }
     },
     "CORE": {
-      "default": 0.55,
-      "mean_reversion": 0.51
+      "default": 0.45,
+      "mean_reversion": 0.45,
+      "by_regime": {
+        "balanced": 0.45,
+        "high_momentum": 0.48
+      }
     },
     "FAST": {
       "default": 0.55,
@@ -59,7 +68,7 @@
       "tp_profile": "normal",
       "max_hold_minutes_fast": 90,
       "max_hold_minutes_core": 0,
-      "min_signal_score": 0.55,
+      "min_signal_score": 0.45,
       "allow_scale_in": true,
       "allow_fast_bucket": true,
       "max_concurrent_trades": 3
@@ -69,7 +78,7 @@
       "tp_profile": "tight",
       "max_hold_minutes_fast": 30,
       "max_hold_minutes_core": 120,
-      "min_signal_score": 0.55,
+      "min_signal_score": 0.45,
       "allow_scale_in": false,
       "allow_fast_bucket": false,
       "max_concurrent_trades": 5

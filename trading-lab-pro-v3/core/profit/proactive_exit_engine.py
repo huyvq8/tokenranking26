@@ -373,35 +373,36 @@ def evaluate_position(
     if trailing_mode == "lock_profit_r" and risk_usd > 0 and quantity > 0 and (
         min_hold_min <= 0 or age_minutes >= min_hold_min
     ):
-        risk_per_unit = abs(entry - float(sl)) if sl else 0.0
-        if risk_per_unit > 0 and side == "long":
-            new_sl = entry + lock_r * risk_per_unit
-            if new_sl < current_price and (sl is None or new_sl > float(sl)):
-                explanation["message"] = "Lock profit ~1R; move SL."
-                return ProactiveExitResult(
-                    action="MOVE_SL",
-                    reason=explanation["message"],
-                    reason_code="moved_sl_to_profit",
-                    in_profit_protection_mode=True,
-                    reversal_exit_score=reversal_score,
-                    suggested_sl=round(new_sl, 6),
-                    partial_tp_pct=0.0,
-                    explanation=explanation,
-                )
-        if risk_per_unit > 0 and side == "short":
-            new_sl = entry - lock_r * risk_per_unit
-            if new_sl > current_price and (sl is None or new_sl < float(sl)):
-                explanation["message"] = "Lock profit ~1R; move SL."
-                return ProactiveExitResult(
-                    action="MOVE_SL",
-                    reason=explanation["message"],
-                    reason_code="moved_sl_to_profit",
-                    in_profit_protection_mode=True,
-                    reversal_exit_score=reversal_score,
-                    suggested_sl=round(new_sl, 6),
-                    partial_tp_pct=0.0,
-                    explanation=explanation,
-                )
+        if not cfg.get("exit_policy_v1_supersedes_trailing"):
+            risk_per_unit = abs(entry - float(sl)) if sl else 0.0
+            if risk_per_unit > 0 and side == "long":
+                new_sl = entry + lock_r * risk_per_unit
+                if new_sl < current_price and (sl is None or new_sl > float(sl)):
+                    explanation["message"] = "Lock profit ~1R; move SL."
+                    return ProactiveExitResult(
+                        action="MOVE_SL",
+                        reason=explanation["message"],
+                        reason_code="moved_sl_to_profit",
+                        in_profit_protection_mode=True,
+                        reversal_exit_score=reversal_score,
+                        suggested_sl=round(new_sl, 6),
+                        partial_tp_pct=0.0,
+                        explanation=explanation,
+                    )
+            if risk_per_unit > 0 and side == "short":
+                new_sl = entry - lock_r * risk_per_unit
+                if new_sl > current_price and (sl is None or new_sl < float(sl)):
+                    explanation["message"] = "Lock profit ~1R; move SL."
+                    return ProactiveExitResult(
+                        action="MOVE_SL",
+                        reason=explanation["message"],
+                        reason_code="moved_sl_to_profit",
+                        in_profit_protection_mode=True,
+                        reversal_exit_score=reversal_score,
+                        suggested_sl=round(new_sl, 6),
+                        partial_tp_pct=0.0,
+                        explanation=explanation,
+                    )
 
     explanation["message"] = "In profit protection; no action (reversal score below threshold)."
     return ProactiveExitResult(

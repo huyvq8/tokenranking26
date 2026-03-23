@@ -4,6 +4,9 @@
   "base_cooldown_seconds": 900,
   "min_cooldown_seconds": 45,
   "max_cooldown_seconds": 1800,
+  "hard_cap_cooldown_seconds": 240,
+  "loss_streak_multiplier": 1.5,
+  "loss_streak_reset_threshold": 3,
   "continuation_threshold": 0.58,
   "danger_threshold": 0.32,
   "continuation_cooldown_seconds": 90,
@@ -31,7 +34,7 @@
   "mean_reversion_adaptive": {
     "enabled": true,
     "min_signal_score": 0.58,
-    "target_cooldown_seconds": 180,
+    "target_cooldown_seconds": 0,
     "not_after_fast_sl": true
   }
 }

@@ -78,12 +78,14 @@ def check_volatility_guard(
     quote: object,
     klines_1h: list,
     config: dict | None = None,
+    current_regime: str | None = None,
 ) -> VolatilityGuardResult:
     """
     Kiểm tra volatility: ATR/price quá cao → block hoặc reduce; biến động 24h cực đoan → reduce.
     quote: object có .price, .volume_24h, .percent_change_24h (MarketQuote).
     klines_1h: list nến 1h (có .open, .high, .low, .close) để tính ATR.
     config: từ load_profit_config() hoặc None (dùng mặc định).
+    current_regime: nếu có và config có ``atr_block_pct_by_regime``, dùng ngưỡng block theo regime (vd. ``high_momentum``).
     """
     cfg = config if config is not None else load_profit_config()
     vol_cfg = cfg.get("volatility_guard") or {}
@@ -102,6 +104,14 @@ def check_volatility_guard(
 
     # Ngưỡng từ config (mặc định: block khi ATR/price > 6%, reduce 50% khi > 4%)
     atr_block_pct = float(vol_cfg.get("atr_block_pct", 0.06))
+    by_reg = vol_cfg.get("atr_block_pct_by_regime")
+    if current_regime and isinstance(by_reg, dict):
+        rk = str(current_regime).strip()
+        if rk and rk in by_reg and by_reg[rk] is not None:
+            try:
+                atr_block_pct = float(by_reg[rk])
+            except (TypeError, ValueError):
+                pass
     atr_reduce_pct = float(vol_cfg.get("atr_reduce_pct", 0.04))
     atr_reduce_size_pct = float(vol_cfg.get("atr_reduce_size_pct", 0.5))
     change_24h_reduce_abs = float(vol_cfg.get("change_24h_reduce_abs", 15.0))  # |change| > 15% → reduce
@@ -125,7 +135,9 @@ def check_volatility_guard(
     if abs(change_24h) >= change_24h_reduce_abs:
         reduce_from_change = change_24h_reduce_size_pct
 
-    reduce_size_pct = min(1.0, reduce_from_atr + reduce_from_change)
+    # Phase-3: avoid multiplicative double-shrink from ATR + 24h change;
+    # use the stronger reducer only.
+    reduce_size_pct = max(reduce_from_atr, reduce_from_change)
     if reduce_size_pct > 0 and not block_reason:
         reasons = []
         if reduce_from_atr > 0:

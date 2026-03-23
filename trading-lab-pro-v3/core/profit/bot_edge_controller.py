@@ -200,6 +200,7 @@ def effective_min_signal_score(
     selected_mode: str,
     strategy_name: str,
     mode_default_min: float,
+    regime: str | None = None,
 ) -> float:
     """
     Per-mode / per-strategy floor for the bot-edge signal gate (confidence vs quality_score).
@@ -210,6 +211,8 @@ def effective_min_signal_score(
           "DEFENSIVE": { "default": 0.78, "mean_reversion": 0.62 },
           "CORE": { "default": 0.62, "mean_reversion": 0.60 }
         }
+
+    Optional ``by_regime`` inside a mode block: ``{"balanced": 0.45, "high_momentum": 0.5}``.
 
     Strategy keys must match ``strategy_name`` (e.g. mean_reversion). Falls back to
     ``default`` inside the mode block, then to ``mode_default_min`` from ``modes.<MODE>.min_signal_score``.
@@ -231,6 +234,11 @@ def effective_min_signal_score(
         v = block.get(strat)
         if isinstance(v, (int, float)):
             return _apply_anti_freeze_relax_to_min_required(float(v))
+    reg = (regime or "").strip().lower()
+    if reg:
+        br = block.get("by_regime")
+        if isinstance(br, dict) and reg in br and isinstance(br.get(reg), (int, float)):
+            return _apply_anti_freeze_relax_to_min_required(float(br[reg]))
     v_def = block.get("default")
     if isinstance(v_def, (int, float)):
         return _apply_anti_freeze_relax_to_min_required(float(v_def))

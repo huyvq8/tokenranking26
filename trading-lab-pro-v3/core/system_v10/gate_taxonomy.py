@@ -68,6 +68,8 @@ def v10_attribution_for_reason_code(reason_code: str | None) -> dict[str, str]:
     if rc == "BOT_EDGE_MIN_SCORE" or rc.startswith("BOT_EDGE"):
         return out(EXEC, "BOT_EDGE")
     if rc.startswith("VOLATILITY_") or rc.startswith("VOLUME_"):
+        if rc == "VOLATILITY_REDUCED_TOO_SMALL":
+            return out(EXEC, "POST_SIZING", "floor")
         return out(EXEC, "MARKET_GUARD")
     if rc in (
         "BELOW_EXCHANGE_MIN_NOTIONAL",

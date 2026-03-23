@@ -3,7 +3,7 @@ Read-only activation diagnostics for execution_policy — log_decision only, no 
 
 Event: execution_policy_activation
 Payload: phase in (
-    tier_resolved | soft_pass_eval | cooldown_bypass_eval | cooldown_hit |
+    tier_resolver_eval | tier_resolved | soft_pass_eval | cooldown_bypass_eval | cooldown_hit |
     entry_timing_outcome | soft_pass_path
 )
 """
@@ -126,6 +126,19 @@ def _emit(phase: str, payload: dict[str, Any], *, symbol: str | None, strategy_n
         )
     except Exception:
         pass
+
+
+def emit_tier_resolver_eval(
+    *,
+    symbol: str,
+    strategy_name: str,
+    trace: dict[str, Any],
+    signal_source: str | None = None,
+) -> None:
+    """Log tier resolution inputs + funnel counters (read-only)."""
+    pl = dict(trace)
+    pl["signal_source"] = (str(signal_source).strip() if signal_source else None)
+    _emit("tier_resolver_eval", pl, symbol=symbol, strategy_name=strategy_name)
 
 
 def emit_tier_resolved(
@@ -303,6 +316,7 @@ __all__ = [
     "emit_entry_timing_outcome",
     "emit_soft_pass_eval",
     "emit_soft_pass_path_skip",
+    "emit_tier_resolver_eval",
     "emit_tier_resolved",
     "execution_policy_config_snapshot",
 ]

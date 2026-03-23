@@ -45,11 +45,20 @@ def test_summarize_reject_breakdown():
 
 
 def test_build_cycle_anti_freeze_payload():
+    _cfg = {
+        "enabled": True,
+        "metrics": {"include_in_cycle_summary": True},
+        "reject_classification": {
+            "hard_reason_codes": ["VOLATILITY_GUARD_BLOCK"],
+            "soft_reason_codes": ["BOT_EDGE_MIN_SCORE"],
+        },
+    }
     p = build_cycle_anti_freeze_payload(
         raw_candidates_count=10,
         rejected_signals=[{"reason_code": "BOT_EDGE_MIN_SCORE"}] * 4
         + [{"reason_code": "VOLATILITY_GUARD_BLOCK"}] * 2,
         shadow_candidates_count=2,
+        cfg=_cfg,
     )
     af = p.get("anti_freeze") or {}
     assert af.get("raw_candidates_count") == 10

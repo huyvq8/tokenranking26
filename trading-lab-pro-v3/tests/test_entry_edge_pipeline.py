@@ -7,6 +7,10 @@ from core.strategies.base import StrategySignal
 from core.signals.entry_timing import evaluate_entry_timing, record_entry_opened
 from core.profit.signal_level_adjust import adjust_signal_sl_tp
 from core.profit.strategy_weight_engine import get_combo_multiplier
+from core.orchestration.cycle import (
+    _combo_soft_bypass_allowed,
+    _post_vol_tradeable_rescue_allowed,
+)
 
 
 def _c(o, h, low, c):
@@ -162,3 +166,21 @@ def test_log_rejected_has_reason_code(tmp_path, monkeypatch):
     data = json.loads(bf.read_text(encoding="utf-8"))
     assert data[-1].get("reason_code") == "RISK_X"
     assert data[-1].get("meta", {}).get("k") == 1
+
+
+def test_combo_soft_bypass_high_momentum_breakout_with_planned_r():
+    assert _combo_soft_bypass_allowed("high_momentum", "breakout_momentum", 0.79) is True
+    assert _combo_soft_bypass_allowed("high_momentum", "trend_following", 0.75) is True
+    assert _combo_soft_bypass_allowed("high_momentum", "mean_reversion", 0.9) is False
+    assert _combo_soft_bypass_allowed("balanced", "breakout_momentum", 0.9) is False
+    assert _combo_soft_bypass_allowed("high_momentum", "breakout_momentum", 0.7) is False
+
+
+def test_post_vol_tradeable_rescue_eligibility():
+    assert _post_vol_tradeable_rescue_allowed("strong", 0.8, None) is True
+    assert _post_vol_tradeable_rescue_allowed("top_priority", 0.75, "shadow_only") is True
+    assert _post_vol_tradeable_rescue_allowed("normal", 0.9, None) is True
+    assert _post_vol_tradeable_rescue_allowed("normal", 0.79, "normal") is True
+    assert _post_vol_tradeable_rescue_allowed("normal", 0.79, "reduced_size") is True
+    assert _post_vol_tradeable_rescue_allowed("normal", 0.74, "reduced_size") is False
+    assert _post_vol_tradeable_rescue_allowed("strong", 0.6, None) is False

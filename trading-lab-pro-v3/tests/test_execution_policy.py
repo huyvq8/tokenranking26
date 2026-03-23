@@ -90,6 +90,112 @@ def test_tradability_rescue_only_top_priority(monkeypatch):
     )
     assert ok2 is True
     assert det2.get("tradability_rescue") is True
+    assert det2.get("variant") == "top_priority_band"
+
+
+def test_tradability_rescue_strong_clamp_when_planned_r_high(monkeypatch):
+    pol = {
+        "enabled": True,
+        "tradability_rescue": {
+            "enabled": True,
+            "allow_tiers": ["top_priority", "strong"],
+            "strong_rescue": {"enabled": True, "min_planned_r_multiple": 0.7},
+            "rescue_floor_usd": 10.0,
+            "hard_min_mult_vs_eff": 0.92,
+        },
+    }
+    monkeypatch.setattr(ep, "load_execution_policy", lambda: pol)
+    ok, det = ep.apply_tradability_rescue_decision(
+        tier="strong",
+        pre_brain_v4_usd=6.0,
+        eff_min_trade_usd=2.0,
+        required_floor=10.0,
+        trigger="below_min_trade_floor",
+        planned_r_multiple=0.85,
+        post_risk_engine_usd=50.0,
+    )
+    assert ok is True
+    assert det.get("variant") == "strong_planned_r_clamp"
+    assert det.get("clamp_pre_brain_usd") == 10.0
+
+
+def test_tradability_rescue_strong_always_clamp_without_planned_r(monkeypatch):
+    pol = {
+        "enabled": True,
+        "tradability_rescue": {
+            "enabled": True,
+            "allow_tiers": ["strong"],
+            "strong_rescue": {
+                "enabled": True,
+                "min_planned_r_multiple": 0.7,
+                "always_allow_clamp_strong_tier": True,
+            },
+        },
+    }
+    monkeypatch.setattr(ep, "load_execution_policy", lambda: pol)
+    ok, det = ep.apply_tradability_rescue_decision(
+        tier="strong",
+        pre_brain_v4_usd=6.0,
+        eff_min_trade_usd=2.0,
+        required_floor=10.0,
+        trigger="below_min_trade_floor",
+        planned_r_multiple=None,
+        post_risk_engine_usd=50.0,
+    )
+    assert ok is True
+    assert det.get("clamp_pre_brain_usd") == 10.0
+
+
+def test_soft_pass_weak_body_high_planned_r_relax(monkeypatch):
+    pol = {
+        "enabled": True,
+        "entry_confirmation": {
+            "soft_pass_weak_body": {
+                "enabled": True,
+                "allow_tiers": ["strong"],
+                "min_effective_signal_score": 0.72,
+            },
+            "high_planned_r_soft_pass": {
+                "enabled": True,
+                "allow_tiers": ["strong"],
+                "min_planned_r_multiple": 0.7,
+                "score_relax_below_gate": 0.05,
+                "size_mult": 0.4,
+            },
+        },
+    }
+    monkeypatch.setattr(ep, "load_execution_policy", lambda: pol)
+
+    sig = StrategySignal(
+        symbol="BTCUSDT",
+        strategy_name="mean_reversion",
+        side="long",
+        confidence=0.7,
+        entry_price=100.0,
+        stop_loss=98.0,
+        take_profit=104.0,
+        rationale="",
+        regime="balanced",
+    )
+    monkeypatch.setattr(ep, "_eff_signal_score", lambda _s: 0.68)
+    monkeypatch.setattr(ep, "_planned_r_from_signal", lambda _s: 0.75)
+
+    ok, meta = ep.should_soft_pass_weak_body(tier="strong", signal=sig)
+    assert ok is True
+    assert meta.get("soft_pass_variant") == "high_planned_r_soft_pass"
+    assert meta.get("size_mult") == 0.4
+
+
+def test_cooldown_bypass_fastpath_planned_r(monkeypatch):
+    monkeypatch.setattr(ep, "load_execution_policy", lambda: {"enabled": True})
+    ok, meta = ep.try_cooldown_policy_bypass(
+        symbol="BTCUSDT",
+        tier="normal",
+        signal=None,
+        planned_r_multiple_val=0.76,
+    )
+    assert ok is True
+    assert meta.get("bypass_variant") == "planned_r_fastpath"
 
 
 def test_funnel_report_smoke(tmp_path: Path):

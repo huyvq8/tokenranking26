@@ -1,11 +1,29 @@
 {
   "version": 1,
   "enabled": true,
-  "comment": "B1 soft-pass: strong+top_priority, score 0.72/0.74. B2 cooldown bypass: strong+top_priority, min_effective 0.78 (trước rescue). B3 tradability_rescue tắt.",
+  "comment": "Soft-pass + high planned-R path; cooldown bypass; tradability rescue (top band + strong clamp khi planned_R cao).",
   "tier_thresholds": {
     "strong_min_confidence": 0.82,
-    "strong_min_effective_signal_score": 0.0,
-    "top_priority_min_advisory_score": 0.88
+    "strong_min_effective_signal_score": 0.76,
+    "top_priority_min_advisory_score": 0.88,
+    "strong": {
+      "global_min_confidence": 0.82,
+      "global_min_effective_signal_score": 0.76,
+      "by_strategy": {
+        "mean_reversion": { "min_confidence": 0.78, "min_effective_signal_score": 0.72 },
+        "trend_following": { "min_confidence": 0.8, "min_effective_signal_score": 0.76 },
+        "breakout_momentum": { "min_confidence": 0.81, "min_effective_signal_score": 0.77 },
+        "liquidity_sweep_reversal": { "min_confidence": 0.8, "min_effective_signal_score": 0.75 }
+      }
+    },
+    "top_priority": {
+      "min_advisory_score": 0.88,
+      "advisory_max_age_seconds": 0,
+      "require_advisory_match": true,
+      "allow_symbol_only_fallback": false,
+      "symbol_only_min_effective_signal_score": 0.85,
+      "symbol_only_min_opportunity_score": 0.86
+    }
   },
   "entry_confirmation": {
     "soft_pass_weak_body": {
@@ -17,6 +35,13 @@
       "enabled": true,
       "allow_tiers": ["top_priority", "strong"],
       "min_effective_signal_score": 0.74
+    },
+    "high_planned_r_soft_pass": {
+      "enabled": true,
+      "allow_tiers": ["strong", "top_priority"],
+      "min_planned_r_multiple": 0.7,
+      "score_relax_below_gate": 0.05,
+      "size_mult": 0.55
     }
   },
   "cooldown": {
@@ -24,16 +49,22 @@
       "enabled": true,
       "allow_tiers": ["top_priority", "strong"],
       "min_effective_signal_score": 0.78,
-      "min_planned_r_multiple": 0.85,
+      "min_planned_r_multiple": 0.75,
       "window_seconds": 3600,
       "max_bypasses_per_symbol_per_window": 1
     }
   },
   "tradability_rescue": {
-    "enabled": false,
+    "enabled": true,
+    "allow_tiers": ["top_priority", "strong"],
     "allow_only_tier": "top_priority",
     "rescue_floor_usd": 10.0,
     "hard_min_mult_vs_eff": 0.92,
-    "only_trigger_below_min_trade_floor": true
+    "only_trigger_below_min_trade_floor": true,
+    "strong_rescue": {
+      "enabled": true,
+      "min_planned_r_multiple": 0.7,
+      "always_allow_clamp_strong_tier": true
+    }
   }
 }

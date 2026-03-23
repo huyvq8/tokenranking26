@@ -61,7 +61,12 @@ from core.signals.entry_context_gates import (
 )
 from core.profit.signal_level_adjust import adjust_signal_sl_tp
 from core.observability.decision_log import log_decision
-from core.observability.execution_policy_diagnostics import emit_tier_resolved
+from core.observability.execution_policy_diagnostics import (
+    diagnostics_log_enabled,
+    emit_entry_timing_outcome,
+    emit_tier_resolved,
+    emit_tier_resolver_eval,
+)
 from core.observability.reject_reason_codes import classify_risk_reject_reason_code
 from core.profit.allocation_engine import compute_allocation_mult
 from core.config import settings, get_effective_single_strategy_mode, get_effective_max_consecutive_loss_stop
@@ -151,6 +156,30 @@ def _anti_freeze_size_after_bot_edge(signal: StrategySignal, symbol: str, final_
     return round(float(final_size_usd) * _emr * _expl, 2)
 
 
+def _combo_soft_bypass_allowed(regime: str | None, strategy_name: str | None, planned_r: float | None) -> bool:
+    reg = (regime or "").strip()
+    st = (strategy_name or "").strip()
+    if reg != "high_momentum":
+        return False
+    if st not in {"trend_following", "breakout_momentum"}:
+        return False
+    if planned_r is None:
+        return False
+    return float(planned_r) + 1e-9 >= 0.75
+
+
+def _post_vol_tradeable_rescue_allowed(
+    tier: str | None, planned_r: float | None, execution_band: str | None
+) -> bool:
+    if planned_r is None:
+        return False
+    pr = float(planned_r)
+    if pr + 1e-9 >= 0.75:
+        return True
+    band = (execution_band or "").strip().lower()
+    return band == "normal" and pr + 1e-9 >= 0.8
+
+
 def _shadow_log_bot_edge_reject(
     symbol: str,
     signal: StrategySignal,
@@ -196,6 +225,23 @@ def _close_position_with_optional_paper(executor, paper, db, pos, price, note: s
             return paper.close_position(db, pos, price, note=note)
         except Exception:
             return None
+
+
+def _apply_exit_policy_v1_before_open(signal, regime: str, klines_for_atr: list | None) -> None:
+    """Override TP/SL from exit_policy.v1 (strategy + regime) when enabled."""
+    try:
+        from core.profit.exit_policy import apply_exit_policy_to_signal_at_entry, load_exit_policy_config
+        from core.strategies.signal_structure import atr_mean_range
+
+        cfg = load_exit_policy_config()
+        if not cfg.get("enabled", False):
+            return
+        atr_ep = None
+        if klines_for_atr and len(klines_for_atr) >= 15:
+            atr_ep = atr_mean_range(klines_for_atr, 14)
+        apply_exit_policy_to_signal_at_entry(signal, regime=str(regime), atr=atr_ep, cfg=cfg)
+    except Exception:
+        pass
 
 
 def _build_sizing_trace_payload(
@@ -387,19 +433,33 @@ def _apply_entry_edge_pipeline(
     cm = 1.0
     candle_id = _decision_candle_id_1h(klines_full or [])
     try:
-        from core.execution.execution_policy import resolve_execution_priority_tier
+        from core.execution.execution_policy import resolve_execution_priority_tier_with_trace
 
-        _ep_tier = resolve_execution_priority_tier(
+        _ep_tier, _tier_trace = resolve_execution_priority_tier_with_trace(
             symbol=symbol,
             strategy_name=(getattr(signal, "strategy_name", "") or "").strip(),
             signal=signal,
         )
         setattr(signal, "_execution_priority_tier", _ep_tier)
+        if diagnostics_log_enabled():
+            _ss_tr = getattr(signal, "signal_source", None) or getattr(signal, "native_signal_id", None)
+            emit_tier_resolver_eval(
+                symbol=symbol,
+                strategy_name=(getattr(signal, "strategy_name", "") or "").strip(),
+                trace=_tier_trace,
+                signal_source=str(_ss_tr).strip() if _ss_tr not in (None, "") else None,
+            )
     except Exception:
         setattr(signal, "_execution_priority_tier", "normal")
     setattr(signal, "_entry_timing_pass_tier", "strict")
+    setattr(signal, "_entry_timing_soft_pass_size_mult", None)
     setattr(signal, "_entry_cooldown_policy_bypass", False)
     setattr(signal, "_tradability_rescue_applied", False)
+    setattr(signal, "_tradability_rescue_variant", None)
+    setattr(signal, "_tradability_rescue_pre_size_usd", None)
+    setattr(signal, "_tradability_rescue_post_size_usd", None)
+    setattr(signal, "_tradability_rescue_planned_r_multiple", None)
+    setattr(signal, "_combo_block_relaxed", None)
     if combo_cfg.get("enabled", True):
         cm = get_combo_multiplier(
             combo_mults,
@@ -408,6 +468,53 @@ def _apply_entry_edge_pipeline(
             current_regime or getattr(signal, "regime", None),
             side=getattr(signal, "side", None),
         )
+        _reg_combo = (current_regime or getattr(signal, "regime", None) or "").strip()
+        if cm <= 0:
+            _pr_combo = None
+            try:
+                _pr_combo = planned_r_multiple(signal)
+            except Exception:
+                _pr_combo = None
+            _bypass_r = float(combo_cfg.get("bypass_combo_block_min_planned_r", 0) or 0)
+            if _bypass_r > 1e-12:
+                try:
+                    if _pr_combo is not None and float(_pr_combo) + 1e-9 >= _bypass_r:
+                        cm = 1.0
+                        setattr(signal, "_combo_block_relaxed", "planned_r_ge_threshold")
+                except Exception:
+                    pass
+            # Phase-3: allow momentum strategies to bypass hard combo block in high_momentum
+            # when planned R is still acceptable.
+            _st_combo = str(getattr(signal, "strategy_name", "") or "").strip()
+            if cm <= 0 and _combo_soft_bypass_allowed(_reg_combo, _st_combo, _pr_combo):
+                cm = 1.0
+                setattr(signal, "_combo_block_relaxed", "high_momentum_planned_r_soft_bypass")
+                try:
+                    log_decision(
+                        "execution_policy_trace",
+                        {
+                            "stage": "combo",
+                            "execution_priority_tier": getattr(signal, "_execution_priority_tier", "normal"),
+                            "combo_soft_bypass": True,
+                            "combo_soft_warning_reason": (
+                                "combo underperforming, but allowed in high_momentum "
+                                "because planned_R >= 0.75"
+                            ),
+                            "planned_r_multiple": round(float(_pr_combo), 4),
+                            "regime": _reg_combo,
+                            "strategy_name": _st_combo,
+                        },
+                        symbol=symbol,
+                        strategy_name=signal.strategy_name,
+                        reason_code="COMBO_SOFT_BYPASS",
+                    )
+                except Exception:
+                    pass
+            if cm <= 0:
+                _hm_cm = float(combo_cfg.get("high_momentum_combo_block_mult", 0) or 0)
+                if _hm_cm > 1e-12 and _reg_combo == "high_momentum":
+                    cm = _hm_cm
+                    setattr(signal, "_combo_block_relaxed", "high_momentum_mult")
         if cm <= 0:
             combo_meta = {
                 "combo_multiplier": 0.0,
@@ -573,11 +680,6 @@ def _apply_entry_edge_pipeline(
         execution_priority_tier=getattr(signal, "_execution_priority_tier", "normal"),
     )
     try:
-        from core.observability.execution_policy_diagnostics import (
-            diagnostics_log_enabled,
-            emit_entry_timing_outcome,
-        )
-
         if diagnostics_log_enabled():
             emit_entry_timing_outcome(
                 symbol=symbol,
@@ -643,6 +745,18 @@ def _apply_entry_edge_pipeline(
 
     setattr(signal, "_entry_timing_pass_tier", getattr(et, "pass_tier", "strict"))
     setattr(signal, "_entry_cooldown_policy_bypass", bool((et.details or {}).get("ENTRY_COOLDOWN_bypass")))
+    if et.ok:
+        _spm_min = 1.0
+        for _sp in (et.details or {}).get("execution_policy_soft_pass") or []:
+            if isinstance(_sp, dict) and _sp.get("soft_pass_variant") == "high_planned_r_soft_pass":
+                try:
+                    _m = float(_sp.get("size_mult", 1.0))
+                    if 0 < _m < _spm_min:
+                        _spm_min = _m
+                except (TypeError, ValueError):
+                    pass
+        if _spm_min < 1.0:
+            setattr(signal, "_entry_timing_soft_pass_size_mult", _spm_min)
 
     if et.ok and getattr(et, "pass_tier", "strict") == "soft":
         try:
@@ -1296,6 +1410,7 @@ class SimulationCycle:
                 )
                 if signal is None:
                     continue
+                _first_raw_this_cycle = strategy_evaluate_hit_count == 0
                 pre_brain_sizing_chain_log = None
                 symbols_with_strategy_signal.add(symbol)
                 strategy_evaluate_hit_count += 1
@@ -1310,7 +1425,19 @@ class SimulationCycle:
                         selected_mode=bot_edge.selected_mode,
                         strategy_name=getattr(signal, "strategy_name", "") or "",
                         mode_default_min=float(bot_edge.min_signal_score),
+                        regime=str(regime),
                     )
+                    _fc_rel = cycle_af_cfg.get("first_candidate_bot_edge_relax") or {}
+                    if (
+                        _first_raw_this_cycle
+                        and bool(_fc_rel.get("enabled"))
+                        and isinstance(_fc_rel.get("floor"), (int, float))
+                    ):
+                        try:
+                            _fl = float(_fc_rel["floor"])
+                            be_min = min(float(be_min), max(0.0, _fl))
+                        except (TypeError, ValueError):
+                            pass
                     if be_min > 0 and sc + 1e-9 < be_min:
                         be_meta = {
                             "effective_signal_score": round(float(sc), 4),
@@ -1824,7 +1951,9 @@ class SimulationCycle:
                     klines_1h = get_klines_1h(symbol, limit=20)
                 except Exception:
                     klines_1h = []
-                vol_result = check_volatility_guard(symbol, quote, klines_1h, config=profit_cfg)
+                vol_result = check_volatility_guard(
+                    symbol, quote, klines_1h, config=profit_cfg, current_regime=str(regime or "") or None
+                )
                 if not vol_result.allow_trade:
                     logging.getLogger(__name__).info(
                         "REJECTED_SIGNAL symbol=%s strategy=%s reason=%s",
@@ -1947,23 +2076,97 @@ class SimulationCycle:
                         "reason_code": _risk_reject_code,
                     })
                     continue
-                post_risk_engine_usd = float(decision.size_usd)
+                risk_base = float(decision.size_usd)
+                _et_sp = getattr(signal, "_entry_timing_soft_pass_size_mult", None)
+                if _et_sp is not None:
+                    try:
+                        _m_sp = float(_et_sp)
+                        if 0 < _m_sp < 1.0:
+                            risk_base = round(risk_base * _m_sp, 2)
+                    except (TypeError, ValueError):
+                        pass
+                post_risk_engine_usd = risk_base
                 # Phase 1 v6: áp dụng giảm size theo volatility guard
-                size_after_vol = decision.size_usd
+                size_after_vol = risk_base
                 if vol_result.reduce_size_pct > 0:
-                    size_after_vol = round(decision.size_usd * (1.0 - vol_result.reduce_size_pct), 2)
+                    size_after_vol = round(risk_base * (1.0 - vol_result.reduce_size_pct), 2)
                     if size_after_vol < eff_min_trade_usd:
-                        reason = f"Position size too small after volatility reduction ({vol_result.block_reason})"
-                        logging.getLogger(__name__).info(
-                            "REJECTED_SIGNAL symbol=%s strategy=%s reason=%s size_after_vol=%s",
-                            signal.symbol, signal.strategy_name, reason, size_after_vol,
+                        _vol_reject_reason = "VOLATILITY_REDUCED_TOO_SMALL"
+                        _tier_vol = str(getattr(signal, "_execution_priority_tier", "normal") or "normal")
+                        _pr_vol = planned_r_multiple(signal)
+                        _eligible_vol_rescue = (
+                            _vol_reject_reason == "VOLATILITY_REDUCED_TOO_SMALL"
+                            and _post_vol_tradeable_rescue_allowed(
+                                _tier_vol,
+                                _pr_vol,
+                                getattr(bot_edge, "execution_band", None),
+                            )
                         )
-                        rejected_signals.append({
-                            "symbol": signal.symbol,
-                            "strategy_name": signal.strategy_name,
-                            "reason": reason,
-                        })
-                        continue
+                        if _eligible_vol_rescue:
+                            _pre_vol_small = float(size_after_vol)
+                            size_after_vol = float(eff_min_trade_usd)
+                            setattr(signal, "_tradability_rescue_applied", True)
+                            setattr(signal, "_tradability_rescue_variant", "post_vol_tradeable_clamp")
+                            setattr(signal, "_tradability_rescue_pre_size_usd", round(_pre_vol_small, 4))
+                            setattr(signal, "_tradability_rescue_post_size_usd", round(float(size_after_vol), 4))
+                            setattr(signal, "_tradability_rescue_planned_r_multiple", round(float(_pr_vol), 4))
+                            try:
+                                log_decision(
+                                    "execution_policy_trace",
+                                    {
+                                        "stage": "post_vol_tradeable_clamp",
+                                        "tradability_rescue_applied": True,
+                                        "tradability_rescue_variant": "post_vol_tradeable_clamp",
+                                        "pre_rescue_size_usd": round(_pre_vol_small, 4),
+                                        "post_rescue_size_usd": round(float(size_after_vol), 4),
+                                        "required_floor_usd": round(float(eff_min_trade_usd), 4),
+                                        "planned_r_multiple": round(float(_pr_vol), 4),
+                                        "execution_priority_tier": _tier_vol,
+                                    },
+                                    symbol=symbol,
+                                    strategy_name=signal.strategy_name,
+                                    reason_code="PRE_BRAIN_TRADABILITY_RESCUE",
+                                )
+                            except Exception:
+                                pass
+                        else:
+                            reason = (
+                                "Position size too small after volatility reduction "
+                                f"({vol_result.block_reason})"
+                            )
+                            _rej_payload = {
+                                "side": signal.side or "long",
+                                "strategy": signal.strategy_name,
+                                "blocking_stage": "POST_SIZING",
+                                "gate_group": "execution_safety",
+                                "tradability_attribution": "floor",
+                                "volatility_reduction_applied": True,
+                                "size_after_volatility_usd": round(float(size_after_vol), 4),
+                                "required_floor_usd": round(float(eff_min_trade_usd), 4),
+                                "execution_priority_tier": _tier_vol,
+                                "planned_r_multiple": round(float(_pr_vol), 4) if _pr_vol is not None else None,
+                                "native_signal": _native_signal_log_slice(signal),
+                                "reason": reason,
+                            }
+                            logging.getLogger(__name__).info(
+                                "REJECTED_SIGNAL symbol=%s strategy=%s reason=%s size_after_vol=%s",
+                                signal.symbol, signal.strategy_name, reason, size_after_vol,
+                            )
+                            log_decision(
+                                "entry_rejected",
+                                _rej_payload,
+                                symbol=symbol,
+                                strategy_name=signal.strategy_name,
+                                reason_code=_vol_reject_reason,
+                            )
+                            rejected_signals.append({
+                                "symbol": signal.symbol,
+                                "strategy_name": signal.strategy_name,
+                                "reason": reason,
+                                "reason_code": _vol_reject_reason,
+                                "meta": _rej_payload,
+                            })
+                            continue
                 # Phase 2–3 v6: dynamic sizing — confidence_mult × regime_score × strategy_weight × portfolio_heat_mult
                 sizing_cfg = (profit_cfg.get("sizing") or {})
                 allocation_result = compute_allocation_mult(
@@ -2025,6 +2228,11 @@ class SimulationCycle:
                         try:
                             from core.execution.execution_policy import apply_tradability_rescue_decision
 
+                            _prm_res = None
+                            try:
+                                _prm_res = planned_r_multiple(signal)
+                            except Exception:
+                                _prm_res = None
                             _rescued, _rmeta = apply_tradability_rescue_decision(
                                 tier=_tier_pb,
                                 pre_brain_v4_usd=float(pre_modifier_usd),
@@ -2033,10 +2241,34 @@ class SimulationCycle:
                                     _gdet.get("required_floor_usd") or eff_min_trade_usd
                                 ),
                                 trigger="below_min_trade_floor",
+                                planned_r_multiple=_prm_res,
+                                post_risk_engine_usd=float(post_risk_engine_usd),
                             )
                         except Exception:
                             _rescued, _rmeta = False, {}
                     if _rescued:
+                        _clu = (_rmeta or {}).get("clamp_pre_brain_usd")
+                        if _clu is not None:
+                            try:
+                                _clf = float(_clu)
+                                pre_modifier_usd = _clf
+                                final_size_usd = _clf
+                                after_combo_usd = _clf
+                                _pre_brain_chain = build_pre_brain_sizing_chain_log(
+                                    post_risk_engine_usd=float(post_risk_engine_usd),
+                                    after_volatility_guard_usd=float(size_after_vol),
+                                    confidence_mult=float(conf_mult),
+                                    regime_score=float(reg_score),
+                                    strategy_weight=float(strategy_weight),
+                                    portfolio_heat_mult=float(allocation_result.portfolio_heat_mult),
+                                    entry_combo_mult=float(entry_combo_mult),
+                                    after_dynamic_usd=float(after_dynamic_usd),
+                                    after_combo_usd=float(after_combo_usd),
+                                    pre_brain_v4_usd=float(pre_modifier_usd),
+                                    effective_min_trade_usd=float(eff_min_trade_usd),
+                                )
+                            except (TypeError, ValueError):
+                                pass
                         setattr(signal, "_tradability_rescue_applied", True)
                         try:
                             log_decision(
@@ -2121,6 +2353,7 @@ class SimulationCycle:
                     selected_mode=bot_edge.selected_mode,
                     strategy_name=str(signal.strategy_name or ""),
                     mode_default_min=float(bot_edge.min_signal_score),
+                    regime=str(regime),
                 )
                 final_size_usd, _tradable_clamp_meta = apply_tradable_floor_clamp_when_viable(
                     float(final_size_usd),
@@ -2132,6 +2365,9 @@ class SimulationCycle:
                     signal_score=float(effective_signal_score(signal)),
                     required_min_signal_score=float(_req_edge_sc),
                 )
+                _pr_force_floor = planned_r_multiple(signal)
+                if _pr_force_floor is not None and float(_pr_force_floor) + 1e-9 >= 0.75:
+                    final_size_usd = max(float(final_size_usd), float(eff_min_trade_usd))
                 after_tradable_clamp_usd = float(final_size_usd)
                 post_modifier_usd = float(final_size_usd)
                 if _tradable_clamp_meta.get("clamp_applied"):
@@ -2370,6 +2606,7 @@ class SimulationCycle:
                     "OPENING_POSITION symbol=%s strategy=%s side=%s size_usd=%s combo_mult=%s",
                     signal.symbol, signal.strategy_name, signal.side, round(final_size_usd, 2), entry_combo_mult,
                 )
+                _apply_exit_policy_v1_before_open(signal, str(regime), klines_full)
                 position = self.execution.open_position(
                     db, portfolio.id, signal, final_size_usd
                 )
@@ -2606,7 +2843,19 @@ class SimulationCycle:
                                             selected_mode=bot_edge.selected_mode,
                                             strategy_name=getattr(signal, "strategy_name", "") or "",
                                             mode_default_min=float(bot_edge.min_signal_score),
+                                            regime=str(regime),
                                         )
+                                        _fc_rel_s = cycle_af_cfg.get("first_candidate_bot_edge_relax") or {}
+                                        if (
+                                            strategy_evaluate_hit_count == 0
+                                            and bool(_fc_rel_s.get("enabled"))
+                                            and isinstance(_fc_rel_s.get("floor"), (int, float))
+                                        ):
+                                            try:
+                                                _fl_s = float(_fc_rel_s["floor"])
+                                                be_min_s = min(float(be_min_s), max(0.0, _fl_s))
+                                            except (TypeError, ValueError):
+                                                pass
                                         if be_min_s > 0 and sc_s + 1e-9 < be_min_s:
                                             be_meta_s = {
                                                 "effective_signal_score": round(float(sc_s), 4),
@@ -2867,7 +3116,13 @@ class SimulationCycle:
                                             "capital_bucket": normalize_bucket(getattr(signal, "capital_bucket", None)),
                                         })
                                         profit_cfg = profit_cfg_cycle
-                                        vol_result = check_volatility_guard(symbol, quote, klines_1h_short, config=profit_cfg)
+                                        vol_result = check_volatility_guard(
+                                            symbol,
+                                            quote,
+                                            klines_1h_short,
+                                            config=profit_cfg,
+                                            current_regime=str(regime or "") or None,
+                                        )
                                         if vol_result.allow_trade:
                                             available_cash = portfolio.cash_usd
                                             if hasattr(self.execution, "get_available_balance_usd"):
@@ -2960,10 +3215,119 @@ class SimulationCycle:
                                                 bot_edge_max_concurrent=be_max_conc,
                                             )
                                             if decision.approved:
-                                                post_risk_engine_usd = float(decision.size_usd)
-                                                size_after_vol = decision.size_usd
+                                                risk_base_s = float(decision.size_usd)
+                                                _et_sp_s = getattr(signal, "_entry_timing_soft_pass_size_mult", None)
+                                                if _et_sp_s is not None:
+                                                    try:
+                                                        _m_sp_s = float(_et_sp_s)
+                                                        if 0 < _m_sp_s < 1.0:
+                                                            risk_base_s = round(risk_base_s * _m_sp_s, 2)
+                                                    except (TypeError, ValueError):
+                                                        pass
+                                                post_risk_engine_usd = risk_base_s
+                                                size_after_vol = risk_base_s
                                                 if vol_result.reduce_size_pct > 0:
-                                                    size_after_vol = round(decision.size_usd * (1.0 - vol_result.reduce_size_pct), 2)
+                                                    size_after_vol = round(
+                                                        risk_base_s * (1.0 - vol_result.reduce_size_pct), 2
+                                                    )
+                                                if size_after_vol < eff_min_trade_usd:
+                                                    _vol_reject_reason_s = "VOLATILITY_REDUCED_TOO_SMALL"
+                                                    _tier_vol_s = str(
+                                                        getattr(signal, "_execution_priority_tier", "normal")
+                                                        or "normal"
+                                                    )
+                                                    _pr_vol_s = planned_r_multiple(signal)
+                                                    _eligible_vol_rescue_s = (
+                                                        _vol_reject_reason_s == "VOLATILITY_REDUCED_TOO_SMALL"
+                                                        and _post_vol_tradeable_rescue_allowed(
+                                                            _tier_vol_s,
+                                                            _pr_vol_s,
+                                                            getattr(bot_edge, "execution_band", None),
+                                                        )
+                                                    )
+                                                    if _eligible_vol_rescue_s:
+                                                        _pre_vol_small_s = float(size_after_vol)
+                                                        size_after_vol = float(eff_min_trade_usd)
+                                                        setattr(signal, "_tradability_rescue_applied", True)
+                                                        setattr(
+                                                            signal,
+                                                            "_tradability_rescue_variant",
+                                                            "post_vol_tradeable_clamp",
+                                                        )
+                                                        setattr(
+                                                            signal,
+                                                            "_tradability_rescue_pre_size_usd",
+                                                            round(_pre_vol_small_s, 4),
+                                                        )
+                                                        setattr(
+                                                            signal,
+                                                            "_tradability_rescue_post_size_usd",
+                                                            round(float(size_after_vol), 4),
+                                                        )
+                                                        setattr(
+                                                            signal,
+                                                            "_tradability_rescue_planned_r_multiple",
+                                                            round(float(_pr_vol_s), 4),
+                                                        )
+                                                        try:
+                                                            log_decision(
+                                                                "execution_policy_trace",
+                                                                {
+                                                                    "stage": "post_vol_tradeable_clamp",
+                                                                    "tradability_rescue_applied": True,
+                                                                    "tradability_rescue_variant": "post_vol_tradeable_clamp",
+                                                                    "pre_rescue_size_usd": round(_pre_vol_small_s, 4),
+                                                                    "post_rescue_size_usd": round(float(size_after_vol), 4),
+                                                                    "required_floor_usd": round(float(eff_min_trade_usd), 4),
+                                                                    "planned_r_multiple": round(float(_pr_vol_s), 4),
+                                                                    "execution_priority_tier": _tier_vol_s,
+                                                                },
+                                                                symbol=symbol,
+                                                                strategy_name=signal.strategy_name,
+                                                                reason_code="PRE_BRAIN_TRADABILITY_RESCUE",
+                                                            )
+                                                        except Exception:
+                                                            pass
+                                                    else:
+                                                        reason_s = (
+                                                            "Position size too small after volatility reduction "
+                                                            f"({vol_result.block_reason})"
+                                                        )
+                                                        _rej_payload_s = {
+                                                            "side": signal.side or "short",
+                                                            "strategy": signal.strategy_name,
+                                                            "blocking_stage": "POST_SIZING",
+                                                            "gate_group": "execution_safety",
+                                                            "tradability_attribution": "floor",
+                                                            "volatility_reduction_applied": True,
+                                                            "size_after_volatility_usd": round(float(size_after_vol), 4),
+                                                            "required_floor_usd": round(float(eff_min_trade_usd), 4),
+                                                            "execution_priority_tier": _tier_vol_s,
+                                                            "planned_r_multiple": (
+                                                                round(float(_pr_vol_s), 4)
+                                                                if _pr_vol_s is not None
+                                                                else None
+                                                            ),
+                                                            "native_signal": _native_signal_log_slice(signal),
+                                                            "reason": reason_s,
+                                                        }
+                                                        log_decision(
+                                                            "entry_rejected",
+                                                            _rej_payload_s,
+                                                            symbol=symbol,
+                                                            strategy_name=signal.strategy_name,
+                                                            reason_code=_vol_reject_reason_s,
+                                                        )
+                                                        rejected_signals.append(
+                                                            {
+                                                                "symbol": signal.symbol,
+                                                                "strategy_name": signal.strategy_name,
+                                                                "reason": reason_s,
+                                                                "reason_code": _vol_reject_reason_s,
+                                                                "meta": _rej_payload_s,
+                                                            }
+                                                        )
+                                                        continue
                                                 if size_after_vol >= eff_min_trade_usd:
                                                     allocation_result = compute_allocation_mult(
                                                         open_positions_for_allocation,
@@ -3032,6 +3396,11 @@ class SimulationCycle:
                                                                     apply_tradability_rescue_decision,
                                                                 )
 
+                                                                _prm_res_s = None
+                                                                try:
+                                                                    _prm_res_s = planned_r_multiple(signal)
+                                                                except Exception:
+                                                                    _prm_res_s = None
                                                                 _rescued_s, _rmeta_s = (
                                                                     apply_tradability_rescue_decision(
                                                                         tier=_tier_pbs,
@@ -3048,11 +3417,47 @@ class SimulationCycle:
                                                                             or eff_min_trade_usd
                                                                         ),
                                                                         trigger="below_min_trade_floor",
+                                                                        planned_r_multiple=_prm_res_s,
+                                                                        post_risk_engine_usd=float(
+                                                                            post_risk_engine_usd
+                                                                        ),
                                                                     )
                                                                 )
                                                             except Exception:
                                                                 _rescued_s, _rmeta_s = False, {}
                                                         if _rescued_s:
+                                                            _clu_s = (_rmeta_s or {}).get("clamp_pre_brain_usd")
+                                                            if _clu_s is not None:
+                                                                try:
+                                                                    _clf_s = float(_clu_s)
+                                                                    pre_modifier_usd = _clf_s
+                                                                    final_size_usd = _clf_s
+                                                                    after_combo_usd_s = _clf_s
+                                                                    _pre_brain_chain_s = build_pre_brain_sizing_chain_log(
+                                                                        post_risk_engine_usd=float(
+                                                                            post_risk_engine_usd
+                                                                        ),
+                                                                        after_volatility_guard_usd=float(
+                                                                            size_after_vol
+                                                                        ),
+                                                                        confidence_mult=float(conf_mult_s),
+                                                                        regime_score=float(reg_score_s),
+                                                                        strategy_weight=float(strategy_weight),
+                                                                        portfolio_heat_mult=float(
+                                                                            allocation_result.portfolio_heat_mult
+                                                                        ),
+                                                                        entry_combo_mult=float(entry_combo_mult_s),
+                                                                        after_dynamic_usd=float(
+                                                                            after_dynamic_usd_s
+                                                                        ),
+                                                                        after_combo_usd=float(after_combo_usd_s),
+                                                                        pre_brain_v4_usd=float(pre_modifier_usd),
+                                                                        effective_min_trade_usd=float(
+                                                                            eff_min_trade_usd
+                                                                        ),
+                                                                    )
+                                                                except (TypeError, ValueError):
+                                                                    pass
                                                             setattr(signal, "_tradability_rescue_applied", True)
                                                             try:
                                                                 log_decision(
@@ -3157,6 +3562,7 @@ class SimulationCycle:
                                                         selected_mode=bot_edge.selected_mode,
                                                         strategy_name=str(signal.strategy_name or ""),
                                                         mode_default_min=float(bot_edge.min_signal_score),
+                                                        regime=str(regime),
                                                     )
                                                     final_size_usd, _tradable_clamp_meta_s = (
                                                         apply_tradable_floor_clamp_when_viable(
@@ -3170,6 +3576,9 @@ class SimulationCycle:
                                                             required_min_signal_score=float(_req_edge_sc_s),
                                                         )
                                                     )
+                                                    _pr_force_floor_s = planned_r_multiple(signal)
+                                                    if _pr_force_floor_s is not None and float(_pr_force_floor_s) + 1e-9 >= 0.75:
+                                                        final_size_usd = max(float(final_size_usd), float(eff_min_trade_usd))
                                                     after_tradable_clamp_usd_s = float(final_size_usd)
                                                     post_modifier_usd = float(final_size_usd)
                                                     if _tradable_clamp_meta_s.get("clamp_applied"):
@@ -3226,6 +3635,9 @@ class SimulationCycle:
                                                     if final_size_usd >= eff_min_trade_usd:
                                                         final_executable_usd = min(final_size_usd, available_cash)
                                                         final_size_usd = final_executable_usd
+                                                        _apply_exit_policy_v1_before_open(
+                                                            signal, str(regime), klines_1h_short
+                                                        )
                                                         position = self.execution.open_position(db, portfolio.id, signal, final_size_usd)
                                                         if not hasattr(self.execution, "get_available_balance_usd"):
                                                             portfolio.cash_usd -= final_size_usd
@@ -4251,7 +4663,87 @@ class SimulationCycle:
             except Exception:
                 pass
 
-            # 1b) Proactive exit engine (profit protection + reversal + TP1 partial)
+            # 1b) Exit policy v1 — break-even / lock-profit (before proactive lock-profit trailing)
+            try:
+                from core.profit.exit_policy import (
+                    EXIT_POLICY_VERSION,
+                    evaluate_exit_policy_move_sl,
+                    load_exit_policy_config,
+                )
+
+                _ep_cfg_mv = load_exit_policy_config()
+                quote_ep = quotes.get(pos.symbol)
+                if _ep_cfg_mv.get("enabled") and quote_ep:
+                    regime_ep = derive_regime(
+                        quote_ep.percent_change_24h,
+                        quote_ep.volume_24h,
+                    )
+                    hold_sec = 0.0
+                    if getattr(pos, "opened_at", None):
+                        oa = pos.opened_at
+                        if getattr(oa, "tzinfo", None) is not None:
+                            oa = oa.replace(tzinfo=None)
+                        hold_sec = (now - oa).total_seconds()
+                    ep_move = evaluate_exit_policy_move_sl(
+                        pos, price_now, hold_sec, regime_ep, _ep_cfg_mv
+                    )
+                    if ep_move is not None:
+                        key_ss_ep = (pos.symbol, pos.side)
+                        if key_ss_ep not in updated_symbol_side:
+                            try:
+                                _old_sl_ep = float(pos.stop_loss) if pos.stop_loss is not None else None
+                                _new_sl_ep = float(ep_move.suggested_sl)
+                                _open_tr_ep = db.scalar(
+                                    select(Trade)
+                                    .where(Trade.position_id == pos.id, Trade.action == "open")
+                                    .order_by(Trade.id.asc())
+                                )
+                                log_decision(
+                                    "move_sl",
+                                    {
+                                        "position_id": int(pos.id),
+                                        "trade_id": int(_open_tr_ep.id) if _open_tr_ep else None,
+                                        "old_stop_loss": _old_sl_ep,
+                                        "new_stop_loss": _new_sl_ep,
+                                        "price_at_move": float(price_now),
+                                        "side": pos.side,
+                                        "reason": ep_move.reason_human,
+                                        "move_sl_reason": ep_move.move_sl_reason,
+                                        "move_sl_trigger_r": round(ep_move.trigger_r, 6),
+                                        "hold_seconds_at_move": round(ep_move.hold_seconds, 0),
+                                        "exit_policy_version": EXIT_POLICY_VERSION,
+                                    },
+                                    symbol=pos.symbol,
+                                    strategy_name=pos.strategy_name or "?",
+                                    reason_code="MOVE_SL",
+                                    skip_entry_reject_dedupe=True,
+                                )
+                                executor.update_position_sl_tp(
+                                    db,
+                                    pos,
+                                    ep_move.suggested_sl,
+                                    pos.take_profit,
+                                    note=ep_move.move_sl_reason,
+                                )
+                                updated_symbol_side.add(key_ss_ep)
+                                for other in open_positions:
+                                    if (other.symbol, other.side) == key_ss_ep and other.stop_loss is not None:
+                                        other.stop_loss = ep_move.suggested_sl
+                                actions.append(
+                                    {
+                                        "symbol": pos.symbol,
+                                        "side": pos.side,
+                                        "action": "UPDATE_TP_SL",
+                                        "reason": ep_move.reason_human,
+                                    }
+                                )
+                                continue
+                            except Exception:
+                                pass
+            except Exception:
+                pass
+
+            # 1c) Proactive exit engine (profit protection + reversal + TP1 partial)
             try:
                 klines = get_klines_1h(pos.symbol, limit=20)
             except Exception:
@@ -4267,6 +4759,16 @@ class SimulationCycle:
                     load_proactive_exit_config,
                 )
                 pe_cfg = load_proactive_exit_config()
+                try:
+                    from core.profit.exit_policy import load_exit_policy_config as _load_ep_sup
+
+                    _ep_sup = _load_ep_sup()
+                    if _ep_sup.get("enabled", False) and _ep_sup.get(
+                        "supersede_proactive_lock_profit_trailing", True
+                    ):
+                        pe_cfg = {**pe_cfg, "exit_policy_v1_supersedes_trailing": True}
+                except Exception:
+                    pass
                 if brain_v4_ctx:
                     try:
                         from core.brain.policy_apply import merge_proactive_exit_overlay

@@ -19,6 +19,10 @@ def classify_risk_reject_reason_code(reason: str | None) -> str:
         return "DAILY_LOSS_LIMIT"
     if "consecutive" in low and "bucket scope" in low:
         return "BUCKET_SCOPE_CONSECUTIVE_LOSS_STOP"
+    if "size too small after volatility reduction" in low:
+        return "VOLATILITY_REDUCED_TOO_SMALL"
+    if "below min trade after vol reduction" in low:
+        return "VOLATILITY_REDUCED_TOO_SMALL"
     return "RISK_REJECTED"
 
 

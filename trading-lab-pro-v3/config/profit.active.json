@@ -2,11 +2,15 @@
   "entry_guardrail_profile": "MR_LOOSE",
   "volatility_guard": {
     "enabled": true,
-    "atr_block_pct": 0.09,
+    "atr_block_pct": 0.27,
+    "atr_block_pct_by_regime": {
+      "high_momentum": 0.3,
+      "balanced": 0.27
+    },
     "atr_reduce_pct": 0.058,
-    "atr_reduce_size_pct": 0.82,
+    "atr_reduce_size_pct": 0.5,
     "change_24h_reduce_abs": 30.0,
-    "change_24h_reduce_size_pct": 0.88
+    "change_24h_reduce_size_pct": 0.5
   },
   "sizing": {
     "enabled": true,
@@ -42,8 +46,8 @@
     },
     "pre_brain_tradability_guard": {
       "enabled": true,
-      "pre_brain_min_shrink_ratio": 0.3,
-      "pre_brain_min_trade_floor_when_risk_valid": 12
+      "pre_brain_min_shrink_ratio": 0.18,
+      "pre_brain_min_trade_floor_when_risk_valid": 10
     }
   },
   "entry_guardrails": {
@@ -105,15 +109,17 @@
   "combo_performance": {
     "enabled": true,
     "lookback_days": 60,
-    "min_sample": 15,
+    "min_sample": 18,
     "include_regime_in_key": true,
-    "min_sample_regime": 12,
+    "min_sample_regime": 14,
     "include_side_in_key": false,
-    "min_sample_quad": 22,
-    "block_pf_below": 0.92,
-    "block_wr_below": 0.36,
+    "min_sample_quad": 24,
+    "block_pf_below": 0.82,
+    "block_wr_below": 0.3,
     "soft_pf_below": 1.0,
-    "soft_mult": 0.5
+    "soft_mult": 0.5,
+    "bypass_combo_block_min_planned_r": 0.8,
+    "high_momentum_combo_block_mult": 0.5
   },
   "proactive_exit": {
     "enabled": true,

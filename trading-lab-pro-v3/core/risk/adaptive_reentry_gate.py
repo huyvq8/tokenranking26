@@ -211,6 +211,7 @@ def evaluate_reentry(
     base = float(cfg.get("base_cooldown_seconds", 900) or 900)
     min_cd = float(cfg.get("min_cooldown_seconds", 30) or 30)
     max_cd = float(cfg.get("max_cooldown_seconds", 1800) or 1800)
+    hard_cap_cd = float(cfg.get("hard_cap_cooldown_seconds", 240) or 240)
     cont_thr = float(cfg.get("continuation_threshold", 0.6) or 0.6)
     danger_thr = float(cfg.get("danger_threshold", 0.3) or 0.3)
     cont_cd = float(cfg.get("continuation_cooldown_seconds", 90) or 90)
@@ -231,6 +232,10 @@ def evaluate_reentry(
     trend = float(current_context.get("trend_strength") or 0.5)
     struct = str(current_context.get("structure_state") or "pullback")
     vol_lvl = str(current_context.get("volatility_level") or "medium")
+    try:
+        loss_streak = int(current_context.get("loss_streak") or 0)
+    except (TypeError, ValueError):
+        loss_streak = 0
 
     sig_sc = float(new_signal.get("signal_score") or 0)
     planned_r = new_signal.get("planned_r")
@@ -322,13 +327,30 @@ def evaluate_reentry(
         reason_code = "REENTRY_MR_ADAPTIVE_SHORT_COOLDOWN"
         market_ctx = "mr_high_score_relaxed_cooldown"
 
+    # Optional loss-streak cooldown scaling, capped to avoid runaway cooldown.
+    loss_mult = float(cfg.get("loss_streak_multiplier", 1.0) or 1.0)
+    if loss_mult > 1.0:
+        loss_mult = min(loss_mult, 1.5)
+        if loss_streak >= int(cfg.get("loss_streak_reset_threshold", 3) or 3):
+            eff = float(base)
+        elif loss_streak > 0:
+            eff = float(eff) * loss_mult
+    adaptive_mult = float(eff) / max(float(base), 1e-9)
     eff = max(min_cd, min(max_cd, float(eff)))
+    eff = min(float(eff), float(hard_cap_cd))
     details = {
         "previous_exit_reason": exit_reason,
         "market_context": market_ctx,
         "risk_level": risk_level,
         "structure_state": struct,
         "trend_strength": trend,
+        "cooldown_components": {
+            "base": int(round(base)),
+            "adaptive_mult": round(adaptive_mult, 4),
+            "loss_mult": round(loss_mult, 4),
+            "hard_cap_seconds": int(round(hard_cap_cd)),
+            "final": int(round(eff)),
+        },
     }
     return {
         "decision": decision,
