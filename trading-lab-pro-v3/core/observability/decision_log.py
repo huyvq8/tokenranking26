@@ -33,13 +33,37 @@ def log_decision(
     reason_code: str | None = None,
     skip_entry_reject_dedupe: bool = False,
 ) -> None:
-    pl = payload or {}
+    pl = dict(payload or {})
+    if event in ("entry_opened", "entry_rejected"):
+        try:
+            from core.observability.mr_decision_log_context import get_mr_tradability_config_fingerprint
+
+            _mrfp = get_mr_tradability_config_fingerprint()
+            if _mrfp:
+                pl["mr_tradability_config_fingerprint"] = _mrfp
+        except Exception:
+            pass
     if event == "entry_rejected" and not skip_entry_reject_dedupe:
         try:
             from core.observability.reject_dedupe import should_emit_entry_reject
 
             if not should_emit_entry_reject(symbol, strategy_name, reason_code, pl):
                 return
+        except Exception:
+            pass
+    if event == "entry_rejected":
+        try:
+            from core.system_v10.config import is_system_v10_enabled, load_system_v10_config
+
+            if is_system_v10_enabled():
+                _v10 = load_system_v10_config().get("observability") or {}
+                if bool(_v10.get("emit_gate_taxonomy_in_logs", True)):
+                    from core.system_v10.gate_taxonomy import merge_v10_attribution_into_payload
+
+                    merge_v10_attribution_into_payload(
+                        pl,
+                        reason_code or str(pl.get("reason_code") or "") or None,
+                    )
         except Exception:
             pass
     try:

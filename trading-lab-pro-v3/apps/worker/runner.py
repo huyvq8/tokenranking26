@@ -30,6 +30,7 @@ from core.db import (
     ensure_trades_brain_cycle_id_column,
     ensure_trades_decision_trace_id_column,
     ensure_trades_risk_metadata_columns,
+    ensure_trades_execution_kpi_json_column,
 )
 from core.portfolio.models import Portfolio, Position, Trade, DailySnapshot
 
@@ -72,6 +73,7 @@ try:
     ensure_trades_brain_cycle_id_column()
     ensure_trades_decision_trace_id_column()
     ensure_trades_risk_metadata_columns()
+    ensure_trades_execution_kpi_json_column()
     ensure_brain_v4_p1_trace_columns()
     ensure_positions_thesis_columns()
     ensure_learning_artifact_governance_columns()

@@ -19,6 +19,18 @@ _ROOT = Path(__file__).resolve().parent.parent.parent
 _CONFIG_PATH = _ROOT / "config" / "bot_edge_modes.v1.json"
 
 
+def _apply_anti_freeze_relax_to_min_required(resolved: float) -> float:
+    try:
+        from core.observability.runtime_override_store import get_active_relaxed_min_signal_score
+
+        rel = get_active_relaxed_min_signal_score()
+        if rel is not None:
+            return max(0.35, min(float(resolved), float(rel)))
+    except Exception:
+        pass
+    return float(resolved)
+
+
 @dataclass
 class BotEdgeDecision:
     """Kết quả một lần đánh giá (mỗi cycle có thể gọi lại)."""
@@ -36,6 +48,8 @@ class BotEdgeDecision:
     rolling_profit_factor: float | None
     rolling_trade_count: int
     reasons: list[str] = field(default_factory=list)
+    execution_band: str = "normal"
+    anti_freeze_shadow_only: bool = False
 
 
 def load_bot_edge_config() -> dict[str, Any]:
@@ -202,25 +216,25 @@ def effective_min_signal_score(
     """
     base = float(mode_default_min or 0.0)
     if not cfg:
-        return base
+        return _apply_anti_freeze_relax_to_min_required(base)
     by_mode = cfg.get("bot_edge_min_by_mode")
     if not isinstance(by_mode, dict):
-        return base
+        return _apply_anti_freeze_relax_to_min_required(base)
     mode_key = (selected_mode or "").strip().upper()
     block = by_mode.get(mode_key)
     if block is None and selected_mode:
         block = by_mode.get(str(selected_mode).strip())
     if not isinstance(block, dict):
-        return base
+        return _apply_anti_freeze_relax_to_min_required(base)
     strat = (strategy_name or "").strip()
     if strat:
         v = block.get(strat)
         if isinstance(v, (int, float)):
-            return float(v)
+            return _apply_anti_freeze_relax_to_min_required(float(v))
     v_def = block.get("default")
     if isinstance(v_def, (int, float)):
-        return float(v_def)
-    return base
+        return _apply_anti_freeze_relax_to_min_required(float(v_def))
+    return _apply_anti_freeze_relax_to_min_required(base)
 
 
 def compute_bot_edge_decision(
@@ -250,6 +264,8 @@ def compute_bot_edge_decision(
             rolling_profit_factor=None,
             rolling_trade_count=0,
             reasons=["bot_edge disabled"],
+            execution_band="normal",
+            anti_freeze_shadow_only=False,
         )
 
     lookback = int(flat.get("lookback_days_rolling_pf", 30) or 30)
@@ -327,7 +343,7 @@ def compute_bot_edge_decision(
         weights=score_weights,
     )
 
-    return BotEdgeDecision(
+    decision = BotEdgeDecision(
         selected_mode=mode,
         risk_multiplier=max(0.05, float(m.get("risk_multiplier", 1.0) or 1.0)),
         tp_profile=str(m.get("tp_profile", "normal") or "normal"),
@@ -341,4 +357,13 @@ def compute_bot_edge_decision(
         rolling_profit_factor=rolling_pf,
         rolling_trade_count=n_tr,
         reasons=reasons or [f"mode={mode}"],
+        execution_band="normal",
+        anti_freeze_shadow_only=False,
     )
+    try:
+        from core.observability.anti_freeze_edge_slope import apply_edge_slope_to_decision
+        from core.observability.anti_freeze_metrics import load_anti_freeze_config
+
+        return apply_edge_slope_to_decision(decision, load_anti_freeze_config())
+    except Exception:
+        return decision

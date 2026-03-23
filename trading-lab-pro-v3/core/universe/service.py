@@ -126,6 +126,7 @@ def _finalize_universe_refresh(
     had_429_so_far: bool,
     single_mode: str | None,
     scored_rows: list[dict[str, Any]],
+    v10_scan_extras: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     from core.market_data.binance_http_telemetry import (
         consume_binance_http_tick,
@@ -175,6 +176,13 @@ def _finalize_universe_refresh(
             append_universe_refresh_event(snap)
         except Exception:
             logger.exception("universe acceptance append failed")
+    try:
+        from core.system_v10.scan_snapshot import maybe_write_system_v10_scan_snapshot
+
+        _vx = dict(v10_scan_extras or {})
+        maybe_write_system_v10_scan_snapshot(snap, **_vx)
+    except Exception:
+        logger.exception("system_v10 scan snapshot write failed")
     return snap
 
 
@@ -245,11 +253,22 @@ def refresh_universe_snapshot() -> dict[str, Any]:
 
     score_by_symbol: dict[str, dict[str, Any]] = {}
     scored_rows: list[dict[str, Any]] = []
+    scored_rows_all_strategies: list[dict[str, Any]] = []
     excluded_samples: list[dict[str, Any]] = []
 
     dynamic_on = bool(cfg.get("dynamic_shortlist_enabled", True))
     single_mode = _single_strategy_mode()
     thresholds = dict(cfg.get("strategy_score_thresholds") or {})
+    try:
+        from core.system_v10.config import is_system_v10_enabled, load_system_v10_config
+
+        _v10_phase2_rows = (
+            bool(is_system_v10_enabled())
+            and bool((load_system_v10_config().get("scanner") or {}).get("phase2_all_strategy_market_view", True))
+            and bool(single_mode)
+        )
+    except Exception:
+        _v10_phase2_rows = False
 
     if dynamic_on and max_1h > 0 and ticker_by:
         from core.market_data.client import BinanceClient, get_klines_1h
@@ -282,18 +301,30 @@ def refresh_universe_snapshot() -> dict[str, Any]:
                     kline_fail += 1
 
             feat = build_features_from_klines(k1, k15)
-            bundle = score_symbol_all(row, feat, thresholds, single_mode)
-            score_by_symbol[base] = bundle
+            bundle_exec = score_symbol_all(row, feat, thresholds, single_mode)
+            score_by_symbol[base] = bundle_exec
             scored_rows.append(
                 {
                     "symbol": base,
-                    "scores": bundle["scores"],
-                    "best_score": bundle["best_score"],
-                    "best_strategy": bundle["best_strategy"],
-                    "reasons": bundle["reasons"],
-                    "pass_threshold": bundle["pass_threshold"],
+                    "scores": bundle_exec["scores"],
+                    "best_score": bundle_exec["best_score"],
+                    "best_strategy": bundle_exec["best_strategy"],
+                    "reasons": bundle_exec["reasons"],
+                    "pass_threshold": bundle_exec["pass_threshold"],
                 }
             )
+            if _v10_phase2_rows:
+                bundle_market = score_symbol_all(row, feat, thresholds, None)
+                scored_rows_all_strategies.append(
+                    {
+                        "symbol": base,
+                        "scores": bundle_market["scores"],
+                        "best_score": bundle_market["best_score"],
+                        "best_strategy": bundle_market["best_strategy"],
+                        "reasons": bundle_market["reasons"],
+                        "pass_threshold": bundle_market["pass_threshold"],
+                    }
+                )
 
         for base in pre_pool[max_1h : max_1h + 25]:
             excluded_samples.append(
@@ -346,6 +377,38 @@ def refresh_universe_snapshot() -> dict[str, Any]:
 
     _enrich_details(details, score_by_symbol)
 
+    try:
+        from core.system_v10.opportunity_ranking import (
+            build_phase3_ranked_opportunities_bundle,
+            maybe_apply_ranking_to_execution_symbols,
+        )
+        from core.system_v10.scan_snapshot import build_phase2_market_view_kwargs
+
+        _v10_extras = build_phase2_market_view_kwargs(
+            cfg=cfg,
+            single_mode=single_mode,
+            scored_rows=scored_rows,
+            scored_rows_all_strategies=scored_rows_all_strategies,
+            execution_strategy_shortlists=strategy_shortlists,
+            thresholds=thresholds,
+        )
+        _p3 = build_phase3_ranked_opportunities_bundle(
+            cfg_universe=cfg,
+            single_mode=single_mode,
+            scored_rows=scored_rows,
+            scored_rows_all_strategies=scored_rows_all_strategies,
+            thresholds=thresholds,
+            execution_symbols=list(exec_syms),
+        )
+        if _p3:
+            _v10_extras = {**_v10_extras, **_p3}
+            exec_syms, _v10_rank_meta = maybe_apply_ranking_to_execution_symbols(list(exec_syms), _p3)
+            if _v10_rank_meta.get("applied"):
+                details = {**(details or {}), "v10_apply_opportunity_ranking": _v10_rank_meta}
+    except Exception:
+        logger.exception("build_phase2_or_phase3_v10_extras")
+        _v10_extras = {}
+
     if not exec_syms:
         degraded = True
         reasons.append("merge_yielded_empty")
@@ -377,6 +440,7 @@ def refresh_universe_snapshot() -> dict[str, Any]:
             had_429_so_far,
             single_mode,
             scored_rows,
+            v10_scan_extras=_v10_extras,
         )
 
     fail_frac = (kline_fail / klines_fetched) if klines_fetched else 0.0
@@ -422,6 +486,7 @@ def refresh_universe_snapshot() -> dict[str, Any]:
         had_429_so_far,
         single_mode,
         scored_rows,
+        v10_scan_extras=_v10_extras,
     )
 
 

@@ -81,7 +81,7 @@ def analyze_symbol_decisions(rows: list[dict], symbol: str, strategies: list[str
             opened += 1
         if ev == "entry_rejected":
             rejected += 1
-            if rc in ("ENTRY_CHASE_TOP", "ENTRY_EXTENDED_CANDLE", "ENTRY_NO_RETEST", "ENTRY_EXTENDED_ABOVE_MID"):
+            if rc in ("ENTRY_CHASE_TOP", "ENTRY_EXTENDED_CANDLE", "ENTRY_NO_RETEST", "ENTRY_EXTENDED_ABOVE_MID", "ENTRY_LATE_EXTENSION"):
                 chase += 1
             if rc == "COMBO_BLOCKED_EDGE":
                 combo_blk += 1

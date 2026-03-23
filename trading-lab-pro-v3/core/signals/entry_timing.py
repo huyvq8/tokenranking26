@@ -103,12 +103,29 @@ def _volume(c: Any) -> float:
         return 0.0
 
 
+def _diag_effective_signal_score(signal: Any | None) -> float | None:
+    if signal is None:
+        return None
+    try:
+        from core.profit.bot_edge_controller import effective_signal_score
+
+        return float(effective_signal_score(signal))
+    except Exception:
+        return float(getattr(signal, "confidence", 0) or 0)
+
+
 @dataclass
 class EntryTimingResult:
     ok: bool
     reason_code: str
     message: str
     details: dict
+    # strict | soft | reject — auto: reject nếu not ok, strict nếu ok và không set
+    pass_tier: str = ""
+
+    def __post_init__(self) -> None:
+        if self.pass_tier == "":
+            self.pass_tier = "reject" if not self.ok else "strict"
 
 
 def _last_closed_candle(klines: list) -> Any | None:
@@ -130,14 +147,24 @@ def evaluate_entry_timing(
     signal: Any | None = None,
     current_regime: str | None = None,
     volume_24h: float | None = None,
+    execution_priority_tier: str = "normal",
 ) -> EntryTimingResult:
     """
     Return ok=True if entry is allowed. reason_code empty when ok.
     """
     cfg = cfg or load_entry_timing_config()
     details: dict = {"strategy": strategy_name, "symbol": symbol, "side": side}
+    details["execution_priority_tier"] = execution_priority_tier
     if not cfg.get("enabled", True):
         return EntryTimingResult(True, "", "", details)
+
+    def _sig_src() -> str | None:
+        if signal is None:
+            return None
+        v = getattr(signal, "signal_source", None) or getattr(signal, "native_signal_id", None)
+        if v in (None, ""):
+            return None
+        return str(v).strip()
 
     sym_u = (symbol or "").strip().upper()
     cd = cfg.get("cooldown") or {}
@@ -200,9 +227,35 @@ def evaluate_entry_timing(
                     details.update(reentry_payload)
                     details["cooldown_seconds_remaining"] = max(0.0, sec - delta)
                     if delta < sec:
+                        try:
+                            from core.observability.execution_policy_diagnostics import (
+                                diagnostics_log_enabled,
+                                emit_cooldown_hit,
+                            )
+
+                            if diagnostics_log_enabled():
+                                emit_cooldown_hit(
+                                    symbol=sym_u,
+                                    strategy_name=strategy_name,
+                                    side=side,
+                                    context="adaptive_reentry",
+                                    tier=execution_priority_tier,
+                                    planned_r_multiple=pr,
+                                    effective_signal_score=_diag_effective_signal_score(signal),
+                                    signal_source=_sig_src(),
+                                    extra={"reentry_decision": str(out.get("decision") or "")},
+                                )
+                        except Exception:
+                            pass
                         dec = str(out.get("decision") or "")
                         if dec == "allow_strict":
                             strict_sc = float(arc.get("strict_min_signal_score", 0.72) or 0.72)
+                            bys = arc.get("strict_min_signal_score_by_strategy") or {}
+                            if isinstance(bys, dict) and strategy_name in bys:
+                                try:
+                                    strict_sc = float(bys[strategy_name])
+                                except (TypeError, ValueError):
+                                    pass
                             strict_pr = float(arc.get("strict_min_planned_r", 0.45) or 0.45)
                             bonus = float(arc.get("strict_planned_r_bonus", 0.08) or 0.08)
                             sc_ok = float(new_sig.get("signal_score") or 0) >= strict_sc
@@ -220,6 +273,22 @@ def evaluate_entry_timing(
                                     "had_signal_score": new_sig.get("signal_score"),
                                     "had_planned_r": pr,
                                 }
+                                try:
+                                    from core.observability.execution_policy_diagnostics import (
+                                        diagnostics_log_enabled,
+                                        emit_soft_pass_path_skip,
+                                    )
+
+                                    if diagnostics_log_enabled():
+                                        emit_soft_pass_path_skip(
+                                            symbol=sym_u,
+                                            strategy_name=strategy_name,
+                                            tier=execution_priority_tier,
+                                            side=side,
+                                            skip_reason="adaptive_reentry_strict_fail_before_confirmation",
+                                        )
+                                except Exception:
+                                    pass
                                 return EntryTimingResult(
                                     False,
                                     "ADAPTIVE_REENTRY_STRICT_FAIL",
@@ -227,13 +296,72 @@ def evaluate_entry_timing(
                                     details,
                                 )
                         else:
-                            return EntryTimingResult(
-                                False,
-                                "ENTRY_COOLDOWN",
-                                f"Re-entry cooldown ({int(sec)}s eff, {out.get('reason_code')}); "
-                                f"{max(0, int(sec - delta))}s remaining.",
-                                details,
-                            )
+                            _pr_bypass_ar = None
+                            try:
+                                from core.risk.trade_r_metrics import planned_r_multiple as _prm_cd_ar
+
+                                _pr_bypass_ar = _prm_cd_ar(signal)
+                            except Exception:
+                                pass
+                            try:
+                                from core.execution.execution_policy import try_cooldown_policy_bypass
+
+                                _bp_ok, _bp_meta = try_cooldown_policy_bypass(
+                                    symbol=sym_u,
+                                    tier=execution_priority_tier,
+                                    signal=signal,
+                                    planned_r_multiple_val=_pr_bypass_ar,
+                                )
+                            except Exception:
+                                _bp_ok, _bp_meta = False, {}
+                            try:
+                                from core.observability.execution_policy_diagnostics import (
+                                    emit_cooldown_bypass_eval,
+                                )
+
+                                emit_cooldown_bypass_eval(
+                                    symbol=sym_u,
+                                    strategy_name=strategy_name,
+                                    context="adaptive_reentry",
+                                    tier=execution_priority_tier,
+                                    applied=bool(_bp_ok),
+                                    denial_reason=(_bp_meta or {}).get("denial_reason"),
+                                    planned_r_multiple=_pr_bypass_ar,
+                                    effective_signal_score=_diag_effective_signal_score(signal),
+                                    side=side,
+                                    signal_source=_sig_src(),
+                                )
+                            except Exception:
+                                pass
+                            if _bp_ok:
+                                details["ENTRY_COOLDOWN_bypass"] = _bp_meta
+                            else:
+                                details["cooldown_bypass_attempted"] = True
+                                details["cooldown_bypass_denial_reason"] = (_bp_meta or {}).get("denial_reason")
+                                try:
+                                    from core.observability.execution_policy_diagnostics import (
+                                        diagnostics_log_enabled,
+                                        emit_soft_pass_path_skip,
+                                    )
+
+                                    if diagnostics_log_enabled():
+                                        emit_soft_pass_path_skip(
+                                            symbol=sym_u,
+                                            strategy_name=strategy_name,
+                                            tier=execution_priority_tier,
+                                            side=side,
+                                            skip_reason="cooldown_blocked_before_confirmation",
+                                            extra={"context": "adaptive_reentry"},
+                                        )
+                                except Exception:
+                                    pass
+                                return EntryTimingResult(
+                                    False,
+                                    "ENTRY_COOLDOWN",
+                                    f"Re-entry cooldown ({int(sec)}s eff, {out.get('reason_code')}); "
+                                    f"{max(0, int(sec - delta))}s remaining.",
+                                    details,
+                                )
                 # No prior close for this symbol+strategy: legacy clock from last open
         except Exception:
             sec = base_sec
@@ -247,18 +375,126 @@ def evaluate_entry_timing(
                 delta_o = (now - last).total_seconds()
                 details["cooldown_seconds_remaining"] = max(0.0, sec - delta_o)
                 if delta_o < sec:
-                    return EntryTimingResult(
-                        False,
-                        "ENTRY_COOLDOWN",
-                        f"Symbol cooldown active ({int(sec)}s); {int(sec - delta_o)}s remaining.",
-                        details,
-                    )
+                    _pr_bypass_leg = None
+                    try:
+                        from core.risk.trade_r_metrics import planned_r_multiple as _prm_cd2
+
+                        _pr_bypass_leg = _prm_cd2(signal)
+                    except Exception:
+                        pass
+                    try:
+                        from core.observability.execution_policy_diagnostics import (
+                            diagnostics_log_enabled,
+                            emit_cooldown_hit,
+                        )
+
+                        if diagnostics_log_enabled():
+                            emit_cooldown_hit(
+                                symbol=sym_u,
+                                strategy_name=strategy_name,
+                                side=side,
+                                context="legacy_last_entry_clock",
+                                tier=execution_priority_tier,
+                                planned_r_multiple=_pr_bypass_leg,
+                                effective_signal_score=_diag_effective_signal_score(signal),
+                                signal_source=_sig_src(),
+                            )
+                    except Exception:
+                        pass
+                    try:
+                        from core.execution.execution_policy import try_cooldown_policy_bypass
+
+                        _bp2_ok, _bp2_meta = try_cooldown_policy_bypass(
+                            symbol=sym_u,
+                            tier=execution_priority_tier,
+                            signal=signal,
+                            planned_r_multiple_val=_pr_bypass_leg,
+                        )
+                    except Exception:
+                        _bp2_ok, _bp2_meta = False, {}
+                    try:
+                        from core.observability.execution_policy_diagnostics import emit_cooldown_bypass_eval
+
+                        emit_cooldown_bypass_eval(
+                            symbol=sym_u,
+                            strategy_name=strategy_name,
+                            context="legacy_last_entry_clock",
+                            tier=execution_priority_tier,
+                            applied=bool(_bp2_ok),
+                            denial_reason=(_bp2_meta or {}).get("denial_reason"),
+                            planned_r_multiple=_pr_bypass_leg,
+                            effective_signal_score=_diag_effective_signal_score(signal),
+                            side=side,
+                            signal_source=_sig_src(),
+                        )
+                    except Exception:
+                        pass
+                    if _bp2_ok:
+                        details["ENTRY_COOLDOWN_bypass"] = _bp2_meta
+                    else:
+                        details["cooldown_bypass_attempted"] = True
+                        details["cooldown_bypass_denial_reason"] = (_bp2_meta or {}).get("denial_reason")
+                        try:
+                            from core.observability.execution_policy_diagnostics import (
+                                diagnostics_log_enabled,
+                                emit_soft_pass_path_skip,
+                            )
+
+                            if diagnostics_log_enabled():
+                                emit_soft_pass_path_skip(
+                                    symbol=sym_u,
+                                    strategy_name=strategy_name,
+                                    tier=execution_priority_tier,
+                                    side=side,
+                                    skip_reason="cooldown_blocked_before_confirmation",
+                                    extra={"context": "legacy_last_entry_clock"},
+                                )
+                        except Exception:
+                            pass
+                        return EntryTimingResult(
+                            False,
+                            "ENTRY_COOLDOWN",
+                            f"Symbol cooldown active ({int(sec)}s); {int(sec - delta_o)}s remaining.",
+                            details,
+                        )
 
     apply_to = set(cfg.get("apply_to_strategies") or [])
     if apply_to and strategy_name not in apply_to:
+        try:
+            from core.observability.execution_policy_diagnostics import (
+                diagnostics_log_enabled,
+                emit_soft_pass_path_skip,
+            )
+
+            if diagnostics_log_enabled():
+                emit_soft_pass_path_skip(
+                    symbol=sym_u,
+                    strategy_name=strategy_name,
+                    tier=execution_priority_tier,
+                    side=side,
+                    skip_reason="apply_to_excluded",
+                )
+        except Exception:
+            pass
         return EntryTimingResult(True, "", "", details)
 
     if side.lower() != "long":
+        try:
+            from core.observability.execution_policy_diagnostics import (
+                diagnostics_log_enabled,
+                emit_soft_pass_path_skip,
+            )
+
+            if diagnostics_log_enabled():
+                emit_soft_pass_path_skip(
+                    symbol=sym_u,
+                    strategy_name=strategy_name,
+                    tier=execution_priority_tier,
+                    side=side,
+                    skip_reason="short_side_skipped",
+                )
+        except Exception:
+            pass
         # Filters below target long chase / extended bull candles on alt longs
         return EntryTimingResult(True, "", "", details)
 
@@ -278,17 +514,68 @@ def evaluate_entry_timing(
     mid = (h + low) / 2.0
 
     conf = cfg.get("confirmation") or {}
+    if not conf.get("enabled", False):
+        try:
+            from core.observability.execution_policy_diagnostics import (
+                diagnostics_log_enabled,
+                emit_soft_pass_path_skip,
+            )
+
+            if diagnostics_log_enabled():
+                emit_soft_pass_path_skip(
+                    symbol=sym_u,
+                    strategy_name=strategy_name,
+                    tier=execution_priority_tier,
+                    side=side,
+                    skip_reason="confirmation_disabled",
+                )
+        except Exception:
+            pass
     if conf.get("enabled", False):
         body_min = float(conf.get("candle_body_range_ratio_min", 0.25) or 0.25)
         details["confirmation_body_range_ratio"] = round(body_ratio, 4)
         if body_ratio < body_min:
-            return EntryTimingResult(
-                False,
-                "ENTRY_WEAK_BODY",
-                conf.get("reject_message_weak_body")
-                or f"Last 1h candle body/range {body_ratio:.2f} < min {body_min:.2f} (no confirmation).",
-                details,
-            )
+            try:
+                from core.execution.execution_policy import should_soft_pass_weak_body
+
+                sp_ok, sp_meta = should_soft_pass_weak_body(
+                    tier=execution_priority_tier,
+                    signal=signal,
+                )
+            except Exception:
+                sp_ok, sp_meta = False, {}
+            try:
+                from core.observability.execution_policy_diagnostics import emit_soft_pass_eval
+
+                emit_soft_pass_eval(
+                    symbol=sym_u,
+                    strategy_name=strategy_name,
+                    gate="weak_body",
+                    tier=execution_priority_tier,
+                    applied=bool(sp_ok),
+                    denial_reason=(sp_meta or {}).get("denial_reason"),
+                    effective_signal_score=_diag_effective_signal_score(signal),
+                    side=side,
+                    signal_source=_sig_src(),
+                    extra={
+                        "body_ratio": round(body_ratio, 4),
+                        "body_min": body_min,
+                    },
+                )
+            except Exception:
+                pass
+            if sp_ok:
+                _ep = details.setdefault("execution_policy_soft_pass", [])
+                if isinstance(_ep, list):
+                    _ep.append(sp_meta)
+            else:
+                return EntryTimingResult(
+                    False,
+                    "ENTRY_WEAK_BODY",
+                    conf.get("reject_message_weak_body")
+                    or f"Last 1h candle body/range {body_ratio:.2f} < min {body_min:.2f} (no confirmation).",
+                    details,
+                )
 
         vol_lb = max(3, int(conf.get("volume_lookback_bars", 20) or 20))
         vol_min_ratio = float(conf.get("volume_spike_min_ratio", 0) or 0)
@@ -304,16 +591,50 @@ def evaluate_entry_timing(
                     spike_r = v_last / avg_prev
                     details["confirmation_volume_spike_ratio"] = round(spike_r, 4)
                     if spike_r < vol_min_ratio:
-                        return EntryTimingResult(
-                            False,
-                            "ENTRY_LOW_VOLUME_SPIKE",
-                            conf.get("reject_message_volume")
-                            or (
-                                f"Volume vs {vol_lb}h avg {spike_r:.2f} < {vol_min_ratio:.2f}; "
-                                "defer until participation confirms."
-                            ),
-                            details,
-                        )
+                        try:
+                            from core.execution.execution_policy import should_soft_pass_low_volume_spike
+
+                            v_ok, v_meta = should_soft_pass_low_volume_spike(
+                                tier=execution_priority_tier,
+                                signal=signal,
+                            )
+                        except Exception:
+                            v_ok, v_meta = False, {}
+                        try:
+                            from core.observability.execution_policy_diagnostics import emit_soft_pass_eval
+
+                            emit_soft_pass_eval(
+                                symbol=sym_u,
+                                strategy_name=strategy_name,
+                                gate="volume_spike",
+                                tier=execution_priority_tier,
+                                applied=bool(v_ok),
+                                denial_reason=(v_meta or {}).get("denial_reason"),
+                                effective_signal_score=_diag_effective_signal_score(signal),
+                                side=side,
+                                signal_source=_sig_src(),
+                                extra={
+                                    "volume_spike_ratio": details.get("confirmation_volume_spike_ratio"),
+                                    "vol_min_ratio": vol_min_ratio,
+                                },
+                            )
+                        except Exception:
+                            pass
+                        if v_ok:
+                            _ep2 = details.setdefault("execution_policy_soft_pass", [])
+                            if isinstance(_ep2, list):
+                                _ep2.append(v_meta)
+                        else:
+                            return EntryTimingResult(
+                                False,
+                                "ENTRY_LOW_VOLUME_SPIKE",
+                                conf.get("reject_message_volume")
+                                or (
+                                    f"Volume vs {vol_lb}h avg {spike_r:.2f} < {vol_min_ratio:.2f}; "
+                                    "defer until participation confirms."
+                                ),
+                                details,
+                            )
 
         vwap_lb = max(2, int(conf.get("vwap_lookback_bars", 24) or 24))
         max_d_vwap = float(conf.get("max_distance_from_vwap_pct", 0) or 0)
@@ -395,9 +716,10 @@ def evaluate_entry_timing(
     if c > o and body_ratio > 0.55 and price_now > mid * 1.015:
         return EntryTimingResult(
             False,
-            "ENTRY_EXTENDED_ABOVE_MID",
+            "ENTRY_LATE_EXTENSION",
             "Price extended above 1h candle midpoint after strong bullish bar.",
-            {**details, "mid": mid},
+            {**details, "mid": mid, "legacy_reason": "ENTRY_EXTENDED_ABOVE_MID"},
         )
 
-    return EntryTimingResult(True, "", "", details)
+    _pt = "soft" if details.get("execution_policy_soft_pass") else "strict"
+    return EntryTimingResult(True, "", "", details, pass_tier=_pt)

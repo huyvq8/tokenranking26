@@ -11,6 +11,7 @@ from core.portfolio.models import Portfolio, Position, Trade
 from core.portfolio.capital_split import normalize_bucket
 from core.profit.thesis_profiles import apply_thesis_fields_to_position
 from core.risk.daily_r import MIN_RISK_USD_FOR_R_AGGREGATION
+from core.risk.execution_kpi import copy_execution_kpi_open_to_close
 from core.risk.trade_r_metrics import attach_open_trade_risk_fields, infer_close_source_from_note
 from core.strategies.base import StrategySignal
 
@@ -144,6 +145,7 @@ class PaperExecutionSimulator:
             note=note,
             capital_bucket=bclose,
         )
+        copy_execution_kpi_open_to_close(trade, open_trade)
         db.add(trade)
         db.flush()
         return trade
@@ -186,6 +188,12 @@ class PaperExecutionSimulator:
         if risk_usd is not None and float(risk_usd) < MIN_RISK_USD_FOR_R_AGGREGATION:
             risk_usd = None
         bpart = normalize_bucket(getattr(position, "capital_bucket", None))
+        open_trade_p = db.scalar(
+            select(Trade).where(
+                Trade.position_id == position.id,
+                Trade.action == "open",
+            )
+        )
         trade = Trade(
             portfolio_id=position.portfolio_id,
             position_id=position.id,
@@ -201,6 +209,7 @@ class PaperExecutionSimulator:
             note=note or "Partial TP (proactive exit engine)",
             capital_bucket=bpart,
         )
+        copy_execution_kpi_open_to_close(trade, open_trade_p)
         db.add(trade)
         db.flush()
         return trade

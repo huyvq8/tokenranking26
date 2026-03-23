@@ -1,0 +1,5 @@
+{"event": "cycle_execution_summary", "ts": "2099-06-01T12:00:00Z", "payload": {"candidate_rows_after_strategy_filter": 100, "signals_fired_count": 40, "opened_count": 2}}
+{"event": "entry_rejected", "ts": "2099-06-01T12:01:00Z", "reason_code": "ENTRY_WEAK_BODY", "payload": {"v10_blocking_stage": "ENTRY_TIMING_OR_FILTER"}}
+{"event": "entry_rejected", "ts": "2099-06-01T12:01:01Z", "reason_code": "ENTRY_WEAK_BODY", "payload": {"v10_blocking_stage": "ENTRY_TIMING_OR_FILTER"}}
+{"event": "entry_rejected", "ts": "2099-06-01T12:01:02Z", "reason_code": "PRE_BRAIN_TRADABILITY_GUARD", "payload": {"v10_blocking_stage": "TRADABILITY_FLOOR"}}
+{"event": "entry_rejected", "ts": "2099-06-01T12:01:03Z", "reason_code": "RISK_REJECTED", "payload": {"v10_blocking_stage": "CAPACITY"}}

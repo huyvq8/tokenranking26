@@ -15,6 +15,7 @@ from core.db import (
     ensure_trades_brain_cycle_id_column,
     ensure_trades_decision_trace_id_column,
     ensure_trades_risk_metadata_columns,
+    ensure_trades_execution_kpi_json_column,
 )
 
 try:
@@ -37,6 +38,7 @@ try:
     ensure_positions_thesis_columns()
     ensure_learning_artifact_governance_columns()
     ensure_trades_risk_metadata_columns()
+    ensure_trades_execution_kpi_json_column()
 except Exception:
     pass
 

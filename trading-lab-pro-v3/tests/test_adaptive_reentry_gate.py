@@ -186,3 +186,52 @@ def test_build_current_context_keys():
         "structure_state",
         "volume_profile",
     }
+
+
+def test_evaluate_reentry_mean_reversion_high_score_shortens_cooldown():
+    """Branch D: MR + strong signal + not fast SL → allow with shorter effective cooldown."""
+    prev = {
+        "exit_reason": "manual",
+        "realized_r": 0.0,
+        "hold_seconds": 600.0,
+        "mfe_r": 0.01,
+        "mae_r": 0.01,
+        "exit_price": 100.0,
+        "entry_price": 99.0,
+        "exit_timestamp": "2020-01-01T00:00:00Z",
+    }
+    ctx = {
+        "regime": "balanced",
+        "volatility_level": "medium",
+        "trend_strength": 0.7,
+        "structure_state": "pullback",
+        "volume_profile": "normal",
+    }
+    new_sig = {
+        "signal_score": 0.65,
+        "planned_r": 0.5,
+        "direction": "long",
+        "strategy": "mean_reversion",
+        "confirmation_strength": 0.65,
+    }
+    arc = {
+        "adaptive_reentry_enabled": True,
+        "base_cooldown_seconds": 900,
+        "min_cooldown_seconds": 45,
+        "max_cooldown_seconds": 1800,
+        "continuation_threshold": 0.58,
+        "danger_threshold": 0.32,
+        "continuation_cooldown_seconds": 90,
+        "fast_sl_hold_seconds_max": 300,
+        "danger_cooldown_multiplier": 2.5,
+        "mean_reversion_adaptive": {
+            "enabled": True,
+            "min_signal_score": 0.58,
+            "target_cooldown_seconds": 240,
+            "not_after_fast_sl": True,
+        },
+    }
+    out = evaluate_reentry("BTC", "mean_reversion", "long", prev, ctx, new_sig, arc)
+    assert out["decision"] == "allow"
+    assert out["reason_code"] == "REENTRY_MR_ADAPTIVE_SHORT_COOLDOWN"
+    assert int(out["cooldown_effective_seconds"]) == 240

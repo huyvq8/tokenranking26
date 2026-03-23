@@ -1,0 +1,158 @@
+{
+  "version": 1,
+  "enabled": true,
+  "metrics": {
+    "include_in_cycle_summary": true
+  },
+  "exploration_symbols_allowlist": [
+    "BTCUSDT",
+    "ETHUSDT",
+    "SOLUSDT"
+  ],
+  "exploration_quota": {
+    "enabled": false,
+    "max_concurrent_exploration_positions": 2,
+    "max_exploration_notional_pct_of_equity": 15.0,
+    "tag_tier_c": true,
+    "note": "Bật sau khi penalty_engine ổn; tier C + watchdog exploration (allowlist) tính vào slot."
+  },
+  "mean_reversion": {
+    "downgrade_instead_of_reject": false,
+    "downgrade_size_mult": 0.35,
+    "anti_freeze_no_scale_in": true
+  },
+  "reject_classification": {
+    "hard_reason_codes": [
+      "PRE_SIZING_BELOW_MIN_EXECUTABLE",
+      "KILL_SWITCH_ACTIVE",
+      "DATA_ERROR",
+      "PENALTY_TIER_REJECT",
+      "EXPLORATION_QUOTA_FULL",
+      "EXPLORATION_NOTION_CAP"
+    ],
+    "soft_reason_codes": [
+      "BOT_EDGE_MIN_SCORE",
+      "ENTRY_COOLDOWN",
+      "ADAPTIVE_REENTRY_STRICT_FAIL",
+      "COMBO_BLOCKED_EDGE",
+      "CANDIDATE_LOW_PLANNED_R",
+      "MR_NO_REVERSAL_CONFIRMATION",
+      "CONTEXT_GATE_NATIVE_FIELDS_MISSING",
+      "CONTEXT_GATE_EXTENSION_SCORE",
+      "CONTEXT_GATE_SETUP_QUALITY",
+      "CONTEXT_GATE_ENTRY_STYLE",
+      "CONTEXT_GATE_DISTANCE_FROM_HIGH",
+      "CONTEXT_GATE_RECENT_REJECTION_HIGH",
+      "CONTEXT_GATE_BARS_SINCE_HIGH",
+      "CONTEXT_GATE_FAILED_BREAKOUT",
+      "CONTEXT_GATE_PULLBACK_SPEED",
+      "CONTEXT_GATE_PULLBACK_VOLUME",
+      "CONTEXT_GATE_RECLAIM_QUALITY",
+      "CONTEXT_GATE_STRUCTURE_BREAK",
+      "ENTRY_EXTENDED_CANDLE",
+      "ENTRY_CHASE_TOP",
+      "ENTRY_WEAK_BODY",
+      "ENTRY_LOW_VOLUME_SPIKE",
+      "ENTRY_FAR_FROM_VWAP",
+      "ENTRY_NO_KLINES",
+      "ENTRY_NO_RETEST",
+      "ENTRY_LATE_EXTENSION",
+      "SCALE_IN_REJECTED",
+      "VOLATILITY_GUARD_BLOCK"
+    ]
+  },
+  "no_trade_watchdog": {
+    "enabled": true,
+    "hours_no_signals_fired": 2.0,
+    "hours_no_entry_opened": 8.0,
+    "hours_stale_candidates": 4.0,
+    "relax_min_signal_pct": 8.0,
+    "override_ttl_minutes": 90,
+    "min_relaxed_floor": 0.42,
+    "stages": [
+      {
+        "relax_min_signal_pct": 8.0,
+        "override_ttl_minutes": 90,
+        "min_relaxed_floor": 0.42,
+        "exploration_size_mult": 1.0,
+        "exploration_ttl_minutes": 60
+      },
+      {
+        "relax_min_signal_pct": 12.0,
+        "override_ttl_minutes": 120,
+        "min_relaxed_floor": 0.4,
+        "exploration_size_mult": 1.05,
+        "exploration_ttl_minutes": 90
+      },
+      {
+        "relax_min_signal_pct": 16.0,
+        "override_ttl_minutes": 120,
+        "min_relaxed_floor": 0.38,
+        "exploration_size_mult": 1.1,
+        "exploration_ttl_minutes": 90
+      },
+      {
+        "relax_min_signal_pct": 20.0,
+        "override_ttl_minutes": 150,
+        "min_relaxed_floor": 0.36,
+        "exploration_size_mult": 1.15,
+        "exploration_ttl_minutes": 120
+      }
+    ]
+  },
+  "edge_slope": {
+    "enabled": false,
+    "normal_min": 0.62,
+    "bands": [
+      { "min_bot_edge_score": 0.62, "band": "normal", "min_signal_delta": 0.0, "risk_mult_scale": 1.0 },
+      { "min_bot_edge_score": 0.56, "band": "slightly_defensive", "min_signal_delta": 0.03, "risk_mult_scale": 0.92 },
+      { "min_bot_edge_score": 0.5, "band": "reduced_size", "min_signal_delta": 0.01, "risk_mult_scale": 0.85 },
+      { "min_bot_edge_score": 0.44, "band": "exploration_only", "min_signal_delta": -0.06, "risk_mult_scale": 0.5 },
+      { "min_bot_edge_score": 0.0, "band": "shadow_only", "min_signal_delta": -0.08, "risk_mult_scale": 0.25 }
+    ]
+  },
+  "shadow_mode": {
+    "enabled": false,
+    "log_on_bot_edge_reject": true,
+    "followup_enabled": false
+  },
+  "penalty_engine": {
+    "enabled": true,
+    "base_score_fallback": 0.65,
+    "tier_b_size_mult": 0.88,
+    "tier_c_size_mult": 0.5,
+    "gates": {
+      "VOLATILITY_GUARD_BLOCK": { "mode": "soft", "penalty": -0.15 },
+      "ENTRY_WEAK_BODY": { "mode": "soft", "penalty": -0.06 },
+      "ENTRY_LOW_VOLUME_SPIKE": { "mode": "soft", "penalty": -0.06 },
+      "ENTRY_FAR_FROM_VWAP": { "mode": "soft", "penalty": -0.05 },
+      "ENTRY_LATE_EXTENSION": { "mode": "soft", "penalty": -0.06 },
+      "ENTRY_EXTENDED_CANDLE": { "mode": "soft", "penalty": -0.08 },
+      "ENTRY_CHASE_TOP": { "mode": "soft", "penalty": -0.05 },
+      "ENTRY_NO_RETEST": { "mode": "soft", "penalty": -0.05 },
+      "CANDIDATE_LOW_PLANNED_R": { "mode": "soft", "penalty": -0.12 },
+      "CONTEXT_GATE_NATIVE_FIELDS_MISSING": { "mode": "hard", "penalty": 0 },
+      "CONTEXT_GATE_EXTENSION_SCORE": { "mode": "soft", "penalty": -0.06 },
+      "CONTEXT_GATE_SETUP_QUALITY": { "mode": "soft", "penalty": -0.06 },
+      "CONTEXT_GATE_ENTRY_STYLE": { "mode": "soft", "penalty": -0.05 },
+      "CONTEXT_GATE_DISTANCE_FROM_HIGH": { "mode": "soft", "penalty": -0.06 },
+      "CONTEXT_GATE_RECENT_REJECTION_HIGH": { "mode": "soft", "penalty": -0.07 },
+      "CONTEXT_GATE_BARS_SINCE_HIGH": { "mode": "soft", "penalty": -0.05 },
+      "CONTEXT_GATE_FAILED_BREAKOUT": { "mode": "soft", "penalty": -0.07 },
+      "CONTEXT_GATE_PULLBACK_SPEED": { "mode": "soft", "penalty": -0.05 },
+      "CONTEXT_GATE_PULLBACK_VOLUME": { "mode": "soft", "penalty": -0.04 },
+      "CONTEXT_GATE_RECLAIM_QUALITY": { "mode": "soft", "penalty": -0.05 },
+      "CONTEXT_GATE_STRUCTURE_BREAK": { "mode": "hard", "penalty": 0 },
+      "ENTRY_COOLDOWN": { "mode": "hard", "penalty": 0 },
+      "ENTRY_NO_KLINES": { "mode": "hard", "penalty": 0 },
+      "ADAPTIVE_REENTRY_STRICT_FAIL": { "mode": "hard", "penalty": 0 }
+    },
+    "gates_note": "Mã phải khớp core/observability/gate_code_registry.py + report scripts/report_gate_penalty_coverage.py"
+  },
+  "portfolio_targets_pct": {
+    "exploitation": 60,
+    "exploration": 15,
+    "reserve": 25,
+    "note": "Gợi ý §12 — exploration_quota ở trên là bước tách slot; auto capital_split theo % là bước sau."
+  }
+}

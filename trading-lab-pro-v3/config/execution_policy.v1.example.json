@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "enabled": false,
+  "tier_thresholds": {
+    "strong_min_confidence": 0.82,
+    "strong_min_effective_signal_score": 0.0,
+    "top_priority_min_advisory_score": 0.88
+  },
+  "entry_confirmation": {
+    "soft_pass_weak_body": {
+      "enabled": true,
+      "allow_tiers": ["strong", "top_priority"],
+      "min_effective_signal_score": 0.72
+    },
+    "soft_pass_low_volume_spike": {
+      "enabled": true,
+      "allow_tiers": ["strong", "top_priority"],
+      "min_effective_signal_score": 0.74
+    }
+  },
+  "cooldown": {
+    "strong_bypass": {
+      "enabled": true,
+      "allow_tiers": ["top_priority"],
+      "min_effective_signal_score": 0.78,
+      "min_planned_r_multiple": 0.82,
+      "window_seconds": 3600,
+      "max_bypasses_per_symbol_per_window": 2
+    }
+  },
+  "tradability_rescue": {
+    "enabled": true,
+    "allow_only_tier": "top_priority",
+    "rescue_floor_usd": 10.0,
+    "hard_min_mult_vs_eff": 0.92,
+    "only_trigger_below_min_trade_floor": true
+  }
+}

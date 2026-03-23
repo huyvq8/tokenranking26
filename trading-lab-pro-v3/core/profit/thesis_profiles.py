@@ -68,9 +68,17 @@ def resolve_thesis_from_signal(signal: StrategySignal) -> dict[str, Any]:
 
 def apply_thesis_fields_to_position(position: Position, signal: StrategySignal) -> None:
     r = resolve_thesis_from_signal(signal)
+    meta = dict(r["metadata"])
+    tr = getattr(signal, "entry_decision_trace", None)
+    if isinstance(tr, dict) and tr.get("tier"):
+        meta["penalty_tier_at_entry"] = tr.get("tier")
+        if tr.get("penalty_aggregate"):
+            meta["penalty_aggregate_at_entry"] = tr.get("penalty_aggregate")
+    if getattr(signal, "exploration_quota_tag", False):
+        meta["exploration_slot"] = True
     position.thesis_type = r["thesis_type"]
     position.thesis_version = r["version"]
-    position.thesis_metadata_json = json.dumps(r["metadata"], ensure_ascii=False)
+    position.thesis_metadata_json = json.dumps(meta, ensure_ascii=False)
     position.thesis_state = "NORMAL"
     position.thesis_warning_count = 0
     position.thesis_danger_count = 0

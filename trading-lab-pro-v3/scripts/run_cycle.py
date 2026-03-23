@@ -14,6 +14,8 @@ from core.db import (
     SessionLocal,
     ensure_learning_artifact_governance_columns,
     ensure_positions_thesis_columns,
+    ensure_trades_execution_kpi_json_column,
+    ensure_trades_risk_metadata_columns,
 )
 from core.portfolio.models import Portfolio, Position, Trade, DailySnapshot
 from core.journal.models import JournalEntry
@@ -30,6 +32,8 @@ Base.metadata.create_all(bind=engine)
 try:
     ensure_positions_thesis_columns()
     ensure_learning_artifact_governance_columns()
+    ensure_trades_risk_metadata_columns()
+    ensure_trades_execution_kpi_json_column()
 except Exception:
     pass
 

@@ -179,6 +179,13 @@ def ensure_trades_risk_metadata_columns():
         _sqlite_try_add_column("trades", name, typ)
 
 
+def ensure_trades_execution_kpi_json_column():
+    """Add trades.execution_kpi_json (entry path snapshot; copied to close rows) — SQLite."""
+    if "sqlite" not in (settings.database_url or "").lower():
+        return
+    _sqlite_try_add_column("trades", "execution_kpi_json", "TEXT")
+
+
 def _sqlite_try_add_column(table: str, column: str, col_type: str) -> None:
     with engine.connect() as conn:
         try:

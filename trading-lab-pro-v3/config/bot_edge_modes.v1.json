@@ -32,15 +32,15 @@
   "bot_edge_min_by_mode": {
     "DEFENSIVE": {
       "default": 0.55,
-      "mean_reversion": 0.55
+      "mean_reversion": 0.51
     },
     "CORE": {
       "default": 0.55,
-      "mean_reversion": 0.55
+      "mean_reversion": 0.51
     },
     "FAST": {
       "default": 0.55,
-      "mean_reversion": 0.55
+      "mean_reversion": 0.51
     }
   },
   "modes": {

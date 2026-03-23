@@ -2,11 +2,11 @@
   "entry_guardrail_profile": "MR_LOOSE",
   "volatility_guard": {
     "enabled": true,
-    "atr_block_pct": 0.06,
-    "atr_reduce_pct": 0.04,
-    "atr_reduce_size_pct": 0.5,
+    "atr_block_pct": 0.09,
+    "atr_reduce_pct": 0.058,
+    "atr_reduce_size_pct": 0.82,
     "change_24h_reduce_abs": 30.0,
-    "change_24h_reduce_size_pct": 0.25
+    "change_24h_reduce_size_pct": 0.88
   },
   "sizing": {
     "enabled": true,
@@ -15,14 +15,36 @@
       {"max": 0.7, "mult": 1.0},
       {"max": 1.0, "mult": 1.2}
     ],
+    "confidence_multipliers_by_strategy": {
+      "mean_reversion": [
+        {"max": 0.6, "mult": 0.9},
+        {"max": 0.7, "mult": 1.15},
+        {"max": 1.0, "mult": 1.3}
+      ]
+    },
+    "regime_scores_by_strategy": {
+      "mean_reversion": {
+        "risk_off": 0.55
+      }
+    },
     "regime_scores": {
       "high_momentum": 1.0,
-      "risk_off": 0.6,
+      "risk_off": 0.55,
       "balanced": 0.85
     },
     "internal_min_trade_usd": 2,
     "mr_only_min_trade_usd": 12,
-    "under_risk_min_fraction_of_risk_ceiling": 0.65
+    "under_risk_min_fraction_of_risk_ceiling": 0.65,
+    "tradable_floor_clamp_when_viable": {
+      "enabled": true,
+      "require_signal_at_or_above_bot_edge_min": true,
+      "cap_clamp_at_pre_brain_v4_usd": true
+    },
+    "pre_brain_tradability_guard": {
+      "enabled": true,
+      "pre_brain_min_shrink_ratio": 0.3,
+      "pre_brain_min_trade_floor_when_risk_valid": 12
+    }
   },
   "entry_guardrails": {
     "min_stop_distance_pct_default": 0.012,
@@ -73,6 +95,12 @@
       "trend_following": 0.5,
       "mean_reversion": 1.2
     }
+  },
+  "advisory_all_strategy_scan": {
+    "enabled": true,
+    "when_execution_single_strategy_only": true,
+    "max_log_per_cycle": 40,
+    "max_candidates_stored_per_cycle": 200
   },
   "combo_performance": {
     "enabled": true,

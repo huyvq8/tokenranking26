@@ -1,6 +1,7 @@
 """Normalized R metadata: initial risk from position, planned R at entry, validity for aggregates."""
 from __future__ import annotations
 
+from core.risk.execution_kpi import attach_execution_kpi_json_to_open_trade
 from core.portfolio.models import Position, Trade
 from core.risk.daily_r import MIN_RISK_USD_FOR_R_AGGREGATION
 from core.strategies.base import StrategySignal
@@ -120,3 +121,4 @@ def attach_open_trade_risk_fields(
         trade.intended_take_profit = round(float(signal.take_profit), 8)
     else:
         trade.intended_take_profit = None
+    attach_execution_kpi_json_to_open_trade(trade, signal)

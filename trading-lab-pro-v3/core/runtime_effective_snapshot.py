@@ -166,6 +166,10 @@ def compute_runtime_effective_snapshot(
 
     caption = (
         "Worker đọc `dashboard_overrides.json` mỗi cycle (kill switch, single_strategy, Binance). "
+        "Dashboard và Worker cùng path: `core.dashboard_overrides_io.DASHBOARD_OVERRIDES_FILE` "
+        "(thư mục gốc app `trading-lab-pro-v3/dashboard_overrides.json`). "
+        "Bảng trên ghi `mtime` tại thời điểm snapshot được tính; nếu bạn sửa file ngoài dashboard, "
+        "Streamlit có thể hiển thị mtime cũ cho đến khi rerun. "
         "Bot edge chọn mode theo PF/R/regime — `max_concurrent` hiệu lực = min(.env, mode). "
         "`max_positions_per_symbol` chỉ từ .env (Binance executor có thể ép tối đa 1/symbol)."
     )

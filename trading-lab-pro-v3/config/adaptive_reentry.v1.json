@@ -24,5 +24,14 @@
     "trend_following": 0.55,
     "breakout_momentum": 0.7,
     "liquidity_sweep_reversal": 0.85
+  },
+  "strict_min_signal_score_by_strategy": {
+    "mean_reversion": 0.58
+  },
+  "mean_reversion_adaptive": {
+    "enabled": true,
+    "min_signal_score": 0.58,
+    "target_cooldown_seconds": 180,
+    "not_after_fast_sl": true
   }
 }

@@ -300,6 +300,28 @@ def evaluate_reentry(
             reason_code = "REENTRY_ALLOW_STRICT_UNCLEAR"
             market_ctx = "uncertain_structure"
 
+    # D. Mean reversion: shorten base cooldown when signal is strong and last exit was not a fast stop
+    mr_cfg = cfg.get("mean_reversion_adaptive") or {}
+    mr_on = bool(mr_cfg.get("enabled", False)) and strat == "mean_reversion"
+    if (
+        mr_on
+        and decision == "delay"
+        and (not bool(mr_cfg.get("not_after_fast_sl", True)) or not fast_sl)
+        and sig_sc >= float(mr_cfg.get("min_signal_score", 0.58) or 0.58)
+    ):
+        tgt = mr_cfg.get("target_cooldown_seconds")
+        if tgt is not None:
+            try:
+                eff = max(min_cd, min(max_cd, float(tgt)))
+            except (TypeError, ValueError):
+                eff = max(min_cd, min(max_cd, base * 0.5))
+        else:
+            frac = float(mr_cfg.get("cooldown_fraction_of_base", 0.5) or 0.5)
+            eff = max(min_cd, min(max_cd, base * frac))
+        decision = "allow"
+        reason_code = "REENTRY_MR_ADAPTIVE_SHORT_COOLDOWN"
+        market_ctx = "mr_high_score_relaxed_cooldown"
+
     eff = max(min_cd, min(max_cd, float(eff)))
     details = {
         "previous_exit_reason": exit_reason,

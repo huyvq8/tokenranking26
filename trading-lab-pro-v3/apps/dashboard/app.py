@@ -19,6 +19,7 @@ from core.db import (
     ensure_trades_brain_cycle_id_column,
     ensure_trades_decision_trace_id_column,
     ensure_trades_risk_metadata_columns,
+    ensure_trades_execution_kpi_json_column,
 )
 
 try:
@@ -85,6 +86,7 @@ from core.orchestration.runtime_strategy_governance import load_runtime_strategy
 from core.signals.analysis import build_entry_analysis_from_dict
 from core.observability.decision_log_tail import tail_decision_log_entries
 from core.execution import get_execution_backend
+from core.risk.execution_kpi import copy_execution_kpi_open_to_close
 from core.orchestration.cycle import SimulationCycle
 from core.portfolio.capital_split import normalize_bucket
 from core.discovery.mr_scout import (
@@ -117,6 +119,7 @@ try:
     ensure_trades_brain_cycle_id_column()
     ensure_trades_decision_trace_id_column()
     ensure_trades_risk_metadata_columns()
+    ensure_trades_execution_kpi_json_column()
     ensure_brain_v4_p1_trace_columns()
     ensure_positions_thesis_columns()
     ensure_learning_artifact_governance_columns()
@@ -247,7 +250,8 @@ with st.sidebar:
     st.caption(
         f"**Đã lưu — Worker/Risk dùng đúng giá trị này:** Kill switch **{'BẬT' if kill_switch_saved else 'TẮT'}**, "
         f"ngưỡng **-{kill_switch_r_saved} R/ngày**. Nguồn: `dashboard_overrides.json` "
-        f"(`kill_switch_enabled` {'có trong file' if 'kill_switch_enabled' in _ov_ks else 'thiếu → mặc định tắt'}; {_ks_thr_note})."
+        f"(`kill_switch_enabled` {'có trong file' if 'kill_switch_enabled' in _ov_ks else 'thiếu → mặc định tắt'}; {_ks_thr_note}). "
+        "**Runtime:** `core.risk.engine` chỉ đọc `get_effective_kill_switch_*()` từ overrides này — không lấy từ `profit.active.json` hay file khác."
     )
     if (not kill_switch_saved) and float(kill_switch_r_saved) > 0:
         st.warning(
@@ -542,6 +546,581 @@ if _universe_v9:
                 st.caption("Không đọc được acceptance rollup.")
         else:
             st.warning("Chưa có `data/universe_snapshot.json` — khởi động worker hoặc chờ job refresh.")
+st.subheader("Token opportunity scanner — Universe health & funnel")
+st.caption(
+    "Audit pipeline: Binance universe → liquidity → deep scan → strategy fit → shortlist → "
+    "`execution_symbols` → cycle raw_candidates → signals_fired → entry. **Chỉ observability** — "
+    "CLI: `python scripts/report_token_opportunity_scanner_health.py` | Doc: `docs/v9/token_opportunity_scanner_health.md`."
+)
+try:
+    from core.observability.token_opportunity_scanner_health import build_token_opportunity_scanner_health_report
+
+    _tos_rep = build_token_opportunity_scanner_health_report()
+    _sc = _tos_rep.get("scenario_flags") or {}
+    h1, h2, h3, h4, h5 = st.columns(5)
+    h1.metric(
+        "Universe engine",
+        "ON" if _tos_rep.get("universe_engine_enabled") else "OFF",
+    )
+    h2.metric(
+        "Snapshot OK",
+        "yes" if _tos_rep.get("snapshot_execution_ok") else "no",
+        delta=f"age {_tos_rep.get('snapshot_age_seconds')}s" if _tos_rep.get("snapshot_age_seconds") is not None else None,
+    )
+    h3.metric("Degraded", "yes" if _tos_rep.get("snapshot_degraded") else "no")
+    _f = _tos_rep.get("funnel_from_snapshot") or {}
+    h4.metric("Eligible (snap)", _f.get("eligible_liquidity_count") if _f.get("eligible_liquidity_count") is not None else "—")
+    h5.metric("Exec symbols", _f.get("execution_symbols_n") if _f.get("execution_symbols_n") is not None else "—")
+    try:
+        from core.observability.execution_funnel_report import build_execution_funnel_report
+
+        _ef = build_execution_funnel_report(window_hours=24.0)
+        _fs = _ef.get("funnel_sums") or {}
+        st.markdown("**Execution — funnel rollup (24h, từ `cycle_execution_summary`)**")
+        ef1, ef2, ef3, ef4, ef5 = st.columns(5)
+        ef1.metric("Σ candidate rows", int(_fs.get("sum_candidate_rows_after_strategy_filter") or 0))
+        ef2.metric("Σ signals fired", int(_fs.get("sum_signals_fired_count") or 0))
+        ef3.metric("Σ opened", int(_fs.get("sum_opened_count") or 0))
+        _pct = _fs.get("signal_to_open_pct")
+        ef4.metric("Signal→open %", f"{float(_pct):.2f}%" if _pct is not None else "—")
+        ef5.metric("Cycles sig>0, open=0", int(_ef.get("cycles_signals_gt_zero_opens_zero") or 0))
+        _kpi = _ef.get("kpi_snapshot") or {}
+        st.markdown("**Execution KPI (từ `entry_opened.execution_kpi` + cycle rollup)**")
+        k1, k2, k3, k4, k5 = st.columns(5)
+        k1.metric("Strict opens", int(_kpi.get("strict_open_count") or 0))
+        k2.metric("Soft opens", int(_kpi.get("soft_open_count") or 0))
+        k3.metric("Open + CD bypass", int(_kpi.get("cooldown_bypass_open_count") or 0))
+        k4.metric("Open + rescue", int(_kpi.get("tradability_rescue_open_count") or 0))
+        _ep_on = _ef.get("execution_policy_enabled")
+        k5.metric("Policy enabled", "yes" if _ep_on is True else ("no" if _ep_on is False else "—"))
+        _ts = _ef.get("telemetry_sanity") or {}
+        _tsi = _ts.get("issues") or []
+        if _tsi:
+            st.warning("**Telemetry sanity**\n\n" + "\n".join(f"- {x}" for x in _tsi))
+        _stage_tbl = _ef.get("top_entry_reject_by_blocking_stage") or []
+        _gs = _ef.get("entry_gate_soft_fail") or {}
+        if _stage_tbl:
+            st.caption("Top `entry_rejected` theo blocking stage (v10 / taxonomy fallback)")
+            st.dataframe(pd.DataFrame(_stage_tbl), hide_index=True, width="stretch")
+        if _gs.get("by_stage") or _gs.get("top_reason_codes"):
+            st.caption("`entry_gate_soft_fail` — theo stage / reason")
+            g1, g2 = st.columns(2)
+            with g1:
+                st.dataframe(pd.DataFrame(_gs.get("by_stage") or []), hide_index=True, width="stretch")
+            with g2:
+                st.dataframe(pd.DataFrame(_gs.get("top_reason_codes") or []), hide_index=True, width="stretch")
+        _ept = _ef.get("execution_policy_telemetry") or {}
+        st.caption(
+            f"execution_policy_trace: soft={_ept.get('soft_pass_entry_timing_n', 0)} | "
+            f"rescue={_ept.get('pre_brain_rescue_n', 0)} | "
+            f"cooldown_bypass={_ept.get('cooldown_bypass_n', 0)}"
+        )
+        _epa = _ef.get("execution_policy_activation_rollups") or {}
+        _cd_fn = _epa.get("cooldown_funnel") or {}
+        if _epa.get("tier_resolved_counts") or _epa.get("soft_pass_eval", {}).get("attempted_n"):
+            st.markdown("**Execution policy — activation diagnostics (24h, `execution_policy_activation`)**")
+            _s = _epa.get("soft_pass_eval") or {}
+            _c = _epa.get("cooldown_bypass_eval") or {}
+            epa1, epa2, epa3, epa4 = st.columns(4)
+            epa1.metric("Tier events (resolved)", sum(x.get("count", 0) for x in (_epa.get("tier_resolved_counts") or [])))
+            epa2.metric("Soft-pass eval attempted", int(_s.get("attempted_n") or 0))
+            epa3.metric("Soft-pass applied", int(_s.get("applied_n") or 0))
+            epa4.metric("Cooldown hit (wall)", int(_cd_fn.get("cooldown_hit_n") or 0))
+            epb1, epb2, epb3, epb4 = st.columns(4)
+            epb1.metric("CD bypass eval attempted", int(_c.get("attempted_n") or 0))
+            epb2.metric("CD bypass applied", int(_c.get("applied_n") or 0))
+            epb3.metric("CD bypass opened", int(_cd_fn.get("cooldown_bypass_opened_n") or 0))
+            epb4.metric("CD hit, planned_r None", int(_cd_fn.get("cooldown_hit_with_planned_r_none_n") or 0))
+            epb5, epb6 = st.columns(2)
+            epb5.metric("CD eval denied, pr None", int(_epa.get("cooldown_bypass_eval_denied_with_planned_r_none_n") or 0))
+            epb6.metric("Tier resolved, pr None", int(_epa.get("tier_resolved_with_planned_r_none_n") or 0))
+            with st.expander("Activation rollups — tables", expanded=False):
+                if _epa.get("tier_resolved_counts"):
+                    st.caption("Tier distribution (`phase=tier_resolved`)")
+                    st.dataframe(pd.DataFrame(_epa["tier_resolved_counts"]), hide_index=True, width="stretch")
+                if _s.get("denied_by_reason"):
+                    st.caption("Soft-pass denied by reason")
+                    st.dataframe(pd.DataFrame(_s["denied_by_reason"]), hide_index=True, width="stretch")
+                if _c.get("denied_by_reason"):
+                    st.caption("Cooldown bypass eval denied by reason")
+                    st.dataframe(pd.DataFrame(_c["denied_by_reason"]), hide_index=True, width="stretch")
+                if _epa.get("entry_rejected_entry_cooldown_bypass_denial"):
+                    st.caption("`ENTRY_COOLDOWN` rejects — `cooldown_bypass_denial_reason` (post-bypass fail)")
+                    st.dataframe(
+                        pd.DataFrame(_epa["entry_rejected_entry_cooldown_bypass_denial"]),
+                        hide_index=True,
+                        width="stretch",
+                    )
+                if _epa.get("pre_brain_tradability_guard_by_tier"):
+                    st.caption("`PRE_BRAIN_TRADABILITY_GUARD` by `execution_priority_tier`")
+                    st.dataframe(
+                        pd.DataFrame(_epa["pre_brain_tradability_guard_by_tier"]),
+                        hide_index=True,
+                        width="stretch",
+                    )
+            with st.expander("Resolved execution_policy config (loader + file stat)", expanded=False):
+                st.json(_ef.get("execution_policy_resolved_config") or {})
+        _dtab = _ef.get("execution_policy_diagnostic_tables") or {}
+        if _dtab.get("tier_distribution"):
+            st.markdown("**Execution policy — 6 bảng chẩn đoán (24h)**")
+            st.caption("1) Tier distribution (total + by_strategy)")
+            st.dataframe(pd.DataFrame(_dtab.get("tier_distribution") or []), hide_index=True, width="stretch")
+            st.caption("2) Cooldown bypass denied_by_reason (canonical, gồm entry_rejected + bypass_eval)")
+            st.dataframe(pd.DataFrame(_dtab.get("cooldown_bypass_denied_by_reason") or []), hide_index=True, width="stretch")
+            st.caption("3) planned_r_multiple None breakdown")
+            st.dataframe(pd.DataFrame(_dtab.get("planned_r_multiple_none_breakdown") or []), hide_index=True, width="stretch")
+            st.caption("4) Soft-pass denied_by_reason (eval + path skip)")
+            st.dataframe(pd.DataFrame(_dtab.get("soft_pass_denied_by_reason") or []), hide_index=True, width="stretch")
+            st.caption("5) Pre-brain tradability guard by tier")
+            st.dataframe(pd.DataFrame(_dtab.get("pre_brain_tradability_guard_by_tier") or []), hide_index=True, width="stretch")
+            st.caption("6) Ranked-top / advisory rejects + tier distribution")
+            st.dataframe(pd.DataFrame(_dtab.get("ranked_top_rejects_and_tiers") or []), hide_index=True, width="stretch")
+            _n = _dtab.get("notes") or {}
+            if _n.get("ranked_top_correlation"):
+                st.caption(_n["ranked_top_correlation"])
+        _al = _ef.get("system_alerts") or []
+        if _al:
+            st.error("**SYSTEM ALERT**\n\n" + "\n".join(f"- {x}" for x in _al))
+        _sg = _ef.get("suggested_actions") or []
+        if _sg:
+            st.warning("**Gợi ý hành động**\n\n" + "\n".join(f"- {x}" for x in _sg))
+        with st.expander("Execution funnel — chi tiết JSON", expanded=False):
+            st.json(_ef)
+        try:
+            with SessionLocal() as _db_exo:
+                from core.observability.execution_outcome_report import build_execution_outcome_report
+
+                _exo = build_execution_outcome_report(_db_exo, window_hours=168.0)
+            st.markdown("**Execution outcomes (7d, DB `trades` close + `execution_kpi_json`)**")
+            _bpass = _exo.get("by_entry_timing_pass") or {}
+            o1, o2, o3 = st.columns(3)
+            with o1:
+                st.caption("Strict closes")
+                st.json(_bpass.get("strict") or {})
+            with o2:
+                st.caption("Soft closes")
+                st.json(_bpass.get("soft") or {})
+            with o3:
+                st.caption("All full closes")
+                st.json(_exo.get("all_full_closes") or {})
+            with st.expander("Execution outcomes — full JSON", expanded=False):
+                st.json(_exo)
+        except Exception as _exo_err:
+            st.caption(f"Execution outcome report: {_exo_err}")
+    except Exception as _ef_err:
+        st.caption(f"Execution funnel report: {_ef_err}")
+    with st.expander("Funnel — đếm từ snapshot mới nhất", expanded=False):
+        st.json(_f)
+    _sslc = _tos_rep.get("strategy_shortlist_symbol_counts") or {}
+    if _sslc:
+        st.markdown("**Shortlist by strategy** (số symbol / strategy trong snapshot)")
+        _ssc_cols = st.columns(min(4, max(1, len([k for k, v in _sslc.items() if v]))))
+        _i = 0
+        for strat, n in sorted(_sslc.items(), key=lambda x: (-x[1], x[0])):
+            if not n:
+                continue
+            with _ssc_cols[_i % len(_ssc_cols)]:
+                st.metric(str(strat), int(n))
+            _i += 1
+    _exc_top = _tos_rep.get("top_excluded_reason_codes_snapshot") or []
+    if _exc_top:
+        with st.expander("Top skip reasons — universe deep scan / excluded_samples (snapshot)", expanded=False):
+            st.dataframe(pd.DataFrame(_exc_top), hide_index=True, width="stretch")
+    st.markdown("**Scan funnel — rollup JSONL (24h / 7d)**")
+    _ar = _tos_rep.get("acceptance_rollups") or {}
+    _dw = _tos_rep.get("decision_log_windows") or {}
+    u24, u7 = st.columns(2)
+    with u24:
+        st.caption("universe_acceptance_events + cycle_tick (24h)")
+        st.json({"acceptance": _ar.get("24h"), "decision_log_cycles": _dw.get("24h")})
+    with u7:
+        st.caption("universe_acceptance_events + cycle_tick (7d)")
+        st.json({"acceptance": _ar.get("7d"), "decision_log_cycles": _dw.get("7d")})
+    _d24 = _dw.get("24h") or {}
+    st.markdown("**Top blocking sau shortlist (24h)** — reason codes từ `rejected_symbols_sample` + `entry_rejected`")
+    b1, b2 = st.columns(2)
+    with b1:
+        st.caption("Trong cycle_execution_summary.sample")
+        st.dataframe(pd.DataFrame(_d24.get("top_reason_codes_rejected_sample") or []), hide_index=True, width="stretch")
+    with b2:
+        st.caption("entry_rejected events")
+        st.dataframe(pd.DataFrame(_d24.get("top_reason_codes_entry_rejected") or []), hide_index=True, width="stretch")
+    st.markdown("**Top symbols (24h)** — tần suất xuất hiện trong cycle summaries")
+    s1, s2 = st.columns(2)
+    with s1:
+        st.caption("signals_fired_symbols")
+        st.dataframe(pd.DataFrame(_d24.get("top_signals_fired_symbols") or []), hide_index=True, width="stretch")
+    with s2:
+        st.caption("opened_symbols")
+        st.dataframe(pd.DataFrame(_d24.get("top_opened_symbols") or []), hide_index=True, width="stretch")
+    st.markdown("**Phân loại nhanh (observability)**")
+    _badges = []
+    if _sc.get("scanner_universe_engine_off"):
+        _badges.append("Scanner v9: **tắt** (engine off)")
+    if _sc.get("no_universe_refresh_events_24h"):
+        _badges.append("24h: **không** sự kiện universe_refresh")
+    if _sc.get("snapshot_missing_or_unreadable"):
+        _badges.append("Snapshot: **thiếu**")
+    elif _sc.get("execution_symbols_empty"):
+        _badges.append("**execution_symbols rỗng**")
+    if _sc.get("snapshot_stale"):
+        _badges.append("Snapshot **có thể cũ**")
+    if _sc.get("deep_scan_zero_scored_symbols"):
+        _badges.append("Deep scan: **0** scored symbols")
+    elif _sc.get("zero_passing_strategy_fit_latest_snapshot"):
+        _badges.append("Fit: **0** passing strategy (snapshot)")
+    if _sc.get("post_shortlist_gate_pressure_24h") and not _sc.get("opened_positions_in_cycle_summaries_24h"):
+        _badges.append("24h: có **reject**/signal→no-open, chưa thấy open trong summary")
+    if _sc.get("opened_positions_in_cycle_summaries_24h") or _sc.get("entry_opened_events_24h"):
+        _badges.append("24h: **có mở lệnh** (log)")
+    if _badges:
+        st.markdown(" · ".join(_badges))
+    _interp = _tos_rep.get("final_interpretation") or []
+    st.info("\n\n".join(f"- {x}" for x in _interp) if _interp else "Không có diễn giải tự động.")
+except Exception as _tos_err:
+    st.caption(f"Không build được scanner health report: {_tos_err}")
+st.divider()
+try:
+    from core.system_v10.config import is_system_v10_enabled, load_system_v10_config
+
+    if is_system_v10_enabled():
+        st.subheader("System v10 — điều hành")
+        st.caption(
+            "Bật bởi `config/system_v10.v1.json` → `enabled: true`. "
+            "Tài liệu: `docs/v10/system_v10_architecture.md`."
+        )
+        v10_cfg = load_system_v10_config()
+        t_scan, t_exec, t_trad, t_port, t_learn = st.tabs(
+            ["Market Scanner", "Execution Funnel", "Tradability", "Portfolio Allocation", "Learning / Advisory"]
+        )
+        with t_scan:
+            st.markdown(
+                "**Market Scanner** — Phase 2: all-strategy shortlists vs execution-scoped shortlists + diff (chỉ observability)."
+            )
+            try:
+                import time as _time_v10s
+
+                from core.system_v10.scan_snapshot import read_system_v10_scan_snapshot
+
+                _v10snap = read_system_v10_scan_snapshot()
+                if _v10snap:
+                    _sc = _v10snap.get("scanner") or {}
+                    _fr = _v10snap.get("freshness") or {}
+                    _age = _fr.get("age_seconds_snapshot_vs_universe_ts")
+                    _w = _v10snap.get("written_at_unix")
+                    m1, m2, m3 = st.columns(3)
+                    m1.metric("Snapshot version", _v10snap.get("version", "—"))
+                    m2.metric("Age vs universe_ts (s)", _age if _age is not None else "—")
+                    m3.metric(
+                        "written_ago_s",
+                        int(_time_v10s.time()) - int(_w) if _w else "—",
+                    )
+                    st.caption(
+                        "Nguồn: `data/system_v10_scan_snapshot.json`. "
+                        "`all_strategy_shortlists` = market view (4 strategy); "
+                        "`execution_scoped_shortlists` = giống trên `universe_snapshot` khi single_mode."
+                    )
+                    st.markdown("**Shortlist by strategy (market / all-strategy)**")
+                    st.json(_sc.get("all_strategy_shortlists") or _sc.get("shortlist_by_strategy") or {})
+                    st.markdown("**Execution-scoped shortlists**")
+                    st.json(_sc.get("execution_scoped_shortlists") or {})
+                    _diff = _sc.get("symbol_set_diff") or {}
+                    if _diff:
+                        st.markdown("**Chênh lệch scanner ∪ vs execution ∪ vs execution_symbols**")
+                        st.dataframe(
+                            pd.DataFrame(
+                                [
+                                    {"metric": k, "value": str(v)[:500] if not isinstance(v, list) else v[:30]}
+                                    for k, v in _diff.items()
+                                ]
+                            ),
+                            hide_index=True,
+                            width="stretch",
+                        )
+                    _rank = _sc.get("ranked_opportunities") or {}
+                    if _rank:
+                        st.markdown("**Phase 3 — opportunity ranking**")
+                        _apply_r = bool((v10_cfg.get("execution") or {}).get("apply_opportunity_ranking"))
+                        st.caption(
+                            "`phase3_opportunity_ranking.enabled`. "
+                            + (
+                                "**Intervention:** `execution.apply_opportunity_ranking=true` — `execution_symbols` được thu hẹp theo `execution_scope_top` khi refresh universe."
+                                if _apply_r
+                                else "**Observe:** `execution.apply_opportunity_ranking=false` — ranking chỉ trên snapshot; không đổi `execution_symbols`."
+                            )
+                        )
+                        ra = _rank.get("all_strategy_top") or []
+                        rm = _rank.get("missed_due_to_execution_scope") or []
+                        r1, r2 = st.columns(2)
+                        r1.metric("Top all-strategy (rows)", len(ra))
+                        r2.metric("Missed (mạnh, ngoài execution_symbols)", len(rm))
+                        if ra:
+                            st.markdown("**Top ranked — all-strategy market view**")
+                            st.dataframe(pd.DataFrame(ra), hide_index=True, width="stretch")
+                        if rm:
+                            st.markdown("**Ứng viên bị bỏ lỡ do execution scope**")
+                            st.dataframe(pd.DataFrame(rm), hide_index=True, width="stretch")
+                    _p35 = v10_cfg.get("phase35_ranking_validation") or {}
+                    if bool(_p35.get("enabled")):
+                        st.divider()
+                        st.markdown("**Phase 3.5 — Ranking validation** (snapshot vs `decision_log`, read-only)")
+                        st.caption(
+                            "Bật `phase35_ranking_validation.enabled` trong `config/system_v10.v1.json`. "
+                            "Chi tiết: `docs/v10/system_v10_phase35_ranking_validation.md`."
+                        )
+                        if _rank:
+                            try:
+                                from core.system_v10.ranking_validation import build_ranking_validation_report
+
+                                _wh_raw = _p35.get("windows_hours") or [24, 168]
+                                _wh = tuple(
+                                    int(x)
+                                    for x in _wh_raw
+                                    if str(x).strip().lstrip("-").isdigit() and int(x) > 0
+                                )
+                                if not _wh:
+                                    _wh = (24, 168)
+                                _p35rep = build_ranking_validation_report(
+                                    snapshot=_v10snap,
+                                    windows_hours=_wh,
+                                    top_reject_n=int(_p35.get("top_reject_codes_n") or 12),
+                                    top_blocked_n=int(_p35.get("top_blocked_list_n") or 15),
+                                )
+                                if _p35rep.get("ok"):
+                                    for _wlbl, _wdata in (_p35rep.get("windows") or {}).items():
+                                        st.markdown(f"**Cửa sổ {_wlbl}** — theo nhóm ranked")
+                                        st.dataframe(
+                                            pd.DataFrame(
+                                                [
+                                                    {"group": gk, **(gv if isinstance(gv, dict) else {})}
+                                                    for gk, gv in _wdata.items()
+                                                ]
+                                            ),
+                                            hide_index=True,
+                                            width="stretch",
+                                        )
+                                    st.markdown("**Top-ranked but blocked** (execution_scope_top: có reject, không open)")
+                                    _tb = _p35rep.get("top_ranked_but_blocked") or {}
+                                    for _wlbl, _rows in _tb.items():
+                                        st.caption(_wlbl)
+                                        st.dataframe(
+                                            pd.DataFrame(_rows) if _rows else pd.DataFrame(),
+                                            hide_index=True,
+                                            width="stretch",
+                                        )
+                                    st.markdown("**Missed due to scope** (ứng viên mạnh ngoài execution_symbols)")
+                                    _ms = _p35rep.get("missed_due_to_scope") or {}
+                                    for _wlbl, _pack in _ms.items():
+                                        st.caption(_wlbl)
+                                        _gm = _pack.get("group_metrics") if isinstance(_pack, dict) else None
+                                        if isinstance(_gm, dict):
+                                            st.json(_gm)
+                                        _sr = _pack.get("sample_rows") if isinstance(_pack, dict) else []
+                                        st.dataframe(
+                                            pd.DataFrame(_sr) if _sr else pd.DataFrame(),
+                                            hide_index=True,
+                                            width="stretch",
+                                        )
+                                    with st.expander("Phase 3.5 — raw report JSON", expanded=False):
+                                        st.json(_p35rep)
+                                else:
+                                    st.info(_p35rep.get("error") or "Không build được ranking validation.")
+                            except Exception as _p35e:
+                                st.caption(str(_p35e))
+                        else:
+                            st.caption("Chưa có `ranked_opportunities` trên snapshot — bật phase3 opportunity ranking.")
+                    _p4a = v10_cfg.get("phase4a_advisory_router") or {}
+                    if bool(_p4a.get("enabled")):
+                        st.divider()
+                        st.markdown("**Phase 4a — Advisory router** (chỉ ghi log + file; không đổi routing)")
+                        st.caption(
+                            "`phase4a_advisory_router.enabled` — `docs/v10/system_v10_phase4a_advisory_router.md`."
+                        )
+                        try:
+                            from core.system_v10.advisory_router import read_last_advisory_decision
+
+                            _adv = read_last_advisory_decision()
+                            if _adv:
+                                st.markdown("**Advisory best candidate (lần emit gần nhất)**")
+                                st.json(_adv.get("advisory_best_candidate") or {})
+                                st.markdown("**Why not chosen — các top peer còn lại**")
+                                st.dataframe(
+                                    pd.DataFrame(_adv.get("why_not_chosen_for_top_peers") or []),
+                                    hide_index=True,
+                                    width="stretch",
+                                )
+                                st.markdown("**Execution reality vs advisory choice**")
+                                st.json(_adv.get("execution_reality_vs_advisory") or {})
+                                st.markdown(
+                                    "**Missed due to execution scope** (khi fallback all-strategy hoặc missed score cao hơn chosen)"
+                                )
+                                st.json(_adv.get("missed_due_to_execution_scope_context") or {})
+                                with st.expander("Phase 4a — excerpt ranking_validation + meta", expanded=False):
+                                    st.json(
+                                        {
+                                            "emitted_at_unix": _adv.get("emitted_at_unix"),
+                                            "snapshot_written_at_unix": _adv.get("snapshot_written_at_unix"),
+                                            "ranking_validation_excerpt": _adv.get("ranking_validation_excerpt"),
+                                        }
+                                    )
+                                with st.expander("Phase 4a — full advisory payload", expanded=False):
+                                    st.json(_adv)
+                            else:
+                                st.info(
+                                    "Chưa có file advisory last — cần cycle chạy xong với snapshot có `ranked_opportunities`."
+                                )
+                        except Exception as _p4e:
+                            st.caption(str(_p4e))
+                    _p4b = v10_cfg.get("phase4b_advisory_outcome_comparison") or {}
+                    if bool(_p4b.get("enabled")):
+                        st.divider()
+                        st.markdown("**Phase 4b — Advisory vs execution outcomes** (proxy return từ klines)")
+                        st.caption(
+                            "`phase4b_advisory_outcome_comparison.enabled` — "
+                            "`docs/v10/system_v10_phase4b_advisory_outcome_comparison.md`."
+                        )
+                        try:
+                            from core.system_v10.advisory_outcome_comparison import (
+                                build_advisory_outcome_comparison_report,
+                            )
+
+                            _p4brep = build_advisory_outcome_comparison_report()
+                            if _p4brep.get("ok"):
+                                st.markdown("**Tổng hợp theo horizon**")
+                                st.json(_p4brep.get("overall") or {})
+                                st.markdown("**Breakdown — strategy / regime / scope fallback**")
+                                st.json(
+                                    {
+                                        "by_advisory_strategy": _p4brep.get(
+                                            "breakdown_by_advisory_strategy"
+                                        ),
+                                        "by_regime": _p4brep.get("breakdown_by_regime"),
+                                        "by_scope_fallback": _p4brep.get(
+                                            "breakdown_by_scope_fallback"
+                                        ),
+                                    }
+                                )
+                                st.markdown(
+                                    "**Missed due to execution scope — outperform advisory (proxy)**"
+                                )
+                                st.dataframe(
+                                    pd.DataFrame(
+                                        _p4brep.get("missed_due_to_scope_outperformed") or []
+                                    ),
+                                    hide_index=True,
+                                    width="stretch",
+                                )
+                                st.caption(
+                                    f"Tổng trường hợp outperform: "
+                                    f'{_p4brep.get("missed_due_to_scope_outperformed_total_n")}'
+                                )
+                                with st.expander("Phase 4b — raw report", expanded=False):
+                                    st.json(_p4brep)
+                        except Exception as _p4be:
+                            st.caption(str(_p4be))
+                    with st.expander("Full scan snapshot JSON", expanded=False):
+                        st.json(_v10snap)
+                else:
+                    st.info("Chưa có scan snapshot — chờ universe refresh hoặc kiểm tra path trong config.")
+                from core.universe.service import read_universe_snapshot
+
+                _sn = read_universe_snapshot()
+                if _sn:
+                    with st.expander("So sánh: universe_snapshot.json (cùng nguồn refresh)", expanded=False):
+                        st.json(
+                            {
+                                "universe_summary": _sn.get("universe_summary"),
+                                "strategy_shortlists": _sn.get("strategy_shortlists"),
+                                "execution_symbols_n": len(_sn.get("execution_symbols") or []),
+                            }
+                        )
+            except Exception as _e:
+                st.caption(str(_e))
+        with t_exec:
+            st.markdown("**Execution Funnel** — funnel snapshot + rollup `entry_rejected` theo v10 gate group (24h).")
+            try:
+                import time as _time_v10b
+
+                from core.observability.token_opportunity_scanner_health import build_token_opportunity_scanner_health_report
+                from core.system_v10.decision_tail_v10 import rollup_entry_rejects_v10
+
+                _r10 = build_token_opportunity_scanner_health_report()
+                _since = _time_v10b.time() - 24 * 3600.0
+                _rollup = rollup_entry_rejects_v10(since_ts=_since)
+                _snap_f = None
+                try:
+                    from core.system_v10.scan_snapshot import read_system_v10_scan_snapshot
+
+                    _snap_f = read_system_v10_scan_snapshot()
+                except Exception:
+                    pass
+                _rk = ((_snap_f or {}).get("scanner") or {}).get("ranked_opportunities") or {}
+                _ex_top = _rk.get("execution_scope_top") or []
+                st.markdown("**Phase 3 — top ranked trong execution scope** (từ cùng snapshot)")
+                if _ex_top:
+                    st.dataframe(pd.DataFrame(_ex_top), hide_index=True, width="stretch")
+                else:
+                    st.caption("Không có block ranking (tắt phase3) hoặc không có ứng viên pass trong execution_symbols.")
+                st.caption(
+                    "Đối chiếu funnel cycle: `sum_raw_candidates` / `sum_signals_fired` / `sum_opened` trong object dưới."
+                )
+                st.json(
+                    {
+                        "funnel_from_snapshot": _r10.get("funnel_from_snapshot"),
+                        "decision_log_windows_24h": (_r10.get("decision_log_windows") or {}).get("24h"),
+                        "entry_rejected_v10_rollup_24h": _rollup,
+                        "scenario_flags": _r10.get("scenario_flags"),
+                    }
+                )
+            except Exception as _e2:
+                st.caption(str(_e2))
+        with t_trad:
+            st.markdown("**Tradability** — floor từ profit config + đếm reject gắn tag `tradability` (24h, decision_log).")
+            try:
+                import time as _time_v10c
+
+                from core.profit.profit_config_resolve import load_profit_config_resolved
+                from core.system_v10.decision_tail_v10 import rollup_entry_rejects_v10
+
+                _pc = load_profit_config_resolved()
+                _since2 = _time_v10c.time() - 24 * 3600.0
+                _roll2 = rollup_entry_rejects_v10(since_ts=_since2)
+                st.json(
+                    {
+                        "profit_sizing_floor": {
+                            "internal_min_trade_usd": (_pc.get("sizing") or {}).get("internal_min_trade_usd"),
+                            "mr_only_min_trade_usd": (_pc.get("sizing") or {}).get("mr_only_min_trade_usd"),
+                            "tradable_floor_clamp_when_viable": (_pc.get("sizing") or {}).get(
+                                "tradable_floor_clamp_when_viable"
+                            ),
+                            "pre_brain_tradability_guard": (_pc.get("sizing") or {}).get("pre_brain_tradability_guard"),
+                        },
+                        "decision_log_tradability_rollup_24h": {
+                            "tradability_floor_tag_count": _roll2.get("tradability_floor_tag_count"),
+                            "v10_gate_group_counts": _roll2.get("v10_gate_group_counts"),
+                            "entry_rejected_matched_n": _roll2.get("entry_rejected_matched_n"),
+                        },
+                    }
+                )
+            except Exception as _e3:
+                st.caption(str(_e3))
+        with t_port:
+            st.markdown("**Portfolio** — core vs exploration (Phase 4). Hiện: exploration quota config.")
+            try:
+                from core.observability.anti_freeze_metrics import load_anti_freeze_config
+
+                _af = load_anti_freeze_config()
+                st.json({"exploration_quota": _af.get("exploration_quota"), "v10_portfolio": v10_cfg.get("portfolio_allocation")})
+            except Exception as _e4:
+                st.caption(str(_e4))
+        with t_learn:
+            st.markdown("**Learning / Advisory** — tuning chỉ đề xuất; không auto-apply mặc định.")
+            st.json(v10_cfg.get("learning") or {})
+            st.caption("CLI: `scripts/report_gate_tuning_*.py` — xem `docs/v9/gate_tuning_phase_3_engine.md`.")
+        with st.expander("Raw `system_v10` config", expanded=False):
+            st.json(v10_cfg)
+except Exception:
+    pass
 _runtime_single_strategy = (get_effective_single_strategy_mode() or "").strip()
 quotes_now = {}
 signals_now = []  # Ứng viên strategy (mỗi dòng = 1 strategy fire; giống bước evaluate đầu của Worker)
@@ -597,8 +1176,12 @@ try:
                     first_signal_for_symbol = sig
                 _pr = planned_r_multiple(sig)
                 _vol_diag = check_volatility_guard(symbol, q, klines_1h_full, config=_profit_cfg)
-                _conf_mult = get_confidence_multiplier(float(sig.confidence or 0), _profit_cfg)
-                _reg_mult = get_regime_score(regime, _profit_cfg)
+                _conf_mult = get_confidence_multiplier(
+                    float(sig.confidence or 0),
+                    _profit_cfg,
+                    strategy_name=getattr(sig, "strategy_name", None),
+                )
+                _reg_mult = get_regime_score(regime, _profit_cfg, strategy_name=getattr(sig, "strategy_name", None))
                 _sw = get_strategy_weight(_strategy_weights, sig.strategy_name)
                 _single_mode = _runtime_single_strategy
                 _single_block = bool(_single_mode and sig.strategy_name != _single_mode)
@@ -869,8 +1452,8 @@ with SessionLocal() as db:
         recent_worker = tail_decision_log_entries(
             limit=80,
             symbols=wl_set if wl_set else None,
-            events={"entry_rejected", "entry_opened", "cycle_execution_summary"},
-            always_include_events={"cycle_execution_summary"},
+            events={"entry_rejected", "entry_opened", "cycle_execution_summary", "anti_freeze_watchdog"},
+            always_include_events={"cycle_execution_summary", "anti_freeze_watchdog"},
         )
     except Exception:
         recent_worker = []
@@ -916,6 +1499,174 @@ with SessionLocal() as db:
             )
             for r in recent_cycle_summaries[-8:]:
                 st.json(r.get("payload") or {})
+    _af_snap = None
+    for _r in reversed(recent_cycle_summaries or []):
+        _pl = _r.get("payload") if isinstance(_r.get("payload"), dict) else {}
+        if isinstance(_pl.get("anti_freeze"), dict):
+            _be_af = _pl.get("bot_edge") if isinstance(_pl.get("bot_edge"), dict) else {}
+            _af_snap = {
+                "ts": _r.get("ts"),
+                **(_pl.get("anti_freeze") or {}),
+                "execution_band": _be_af.get("execution_band"),
+                "anti_freeze_shadow_only": _be_af.get("anti_freeze_shadow_only"),
+            }
+            break
+    if _af_snap:
+        with st.expander("Anti-freeze metrics (chu kỳ Worker gần nhất)", expanded=False):
+            st.caption(
+                "`raw_candidates_count` / soft vs hard blocked từ `rejected_signals` trong cycle; "
+                "`freeze_hint_high_raw_high_hard` = nghi policy đang chặn quá tay. `edge_slope` bật trong `config/anti_freeze.v1.json`."
+            )
+            st.json(_af_snap)
+    try:
+        from core.observability.anti_freeze_metrics import stale_candidate_freeze_warning
+
+        _freeze_4h = stale_candidate_freeze_warning(recent_cycle_summaries or [], hours=4.0)
+    except Exception:
+        _freeze_4h = {}
+    if _freeze_4h.get("active"):
+        st.warning(
+            "**Anti-freeze (4h):** có `raw_candidates_count` > 0 trong cửa sổ nhưng mọi `cycle_execution_summary` "
+            f"gần đây đều `signals_fired_count` = 0 (N={_freeze_4h.get('cycles_in_window')}). "
+            "Xem watchdog / gate soft-fail trong `config/anti_freeze.v1.json`."
+        )
+    _wdog = [x for x in recent_worker if x.get("event") == "anti_freeze_watchdog"]
+    if _wdog:
+        with st.expander("Anti-freeze watchdog (TTL relax min score)", expanded=False):
+            st.json(_wdog[-1].get("payload") or {})
+    st.subheader("Vận hành essential — Gate tuning v1")
+    st.caption(
+        "`docs/v9/auto_gate_tuning_and_essential_dashboard.md` + Phase 2 scoring (`docs/v9/gate_tuning_phase_2_scoring.md`): flow, gates, proposals, tier, guardrails. "
+        "Đề xuất tuning: `python scripts/report_gate_tuning_candidates.py`."
+    )
+    try:
+        import json as _json_ess
+
+        from core.observability.anti_freeze_metrics import load_anti_freeze_config
+        from core.observability.gate_tuning_engine import compute_ranking_bundle, recent_proposals_from_store
+        from core.observability.gate_tuning_policy import load_gate_tuning_policy
+        from core.observability.penalty_engine import load_penalty_engine_config
+        from core.observability.tier_outcome_metrics import tier_outcome_summary
+
+        _gt_pol = load_gate_tuning_policy()
+        _gt_bundle = compute_ranking_bundle(hours_primary=24.0, hours_compare=168.0)
+        _gt_impact = _gt_bundle["impact_24"]
+        _gt_rank = _gt_bundle["ranking"]
+        _gt_flow = _gt_impact.get("latest_flow") or {}
+        _gt_af_root = load_anti_freeze_config()
+        _gt_pe = load_penalty_engine_config(_gt_af_root)
+        _gt_gates_cfg = _gt_pe.get("gates") if isinstance(_gt_pe.get("gates"), dict) else {}
+
+        st.markdown("**1) Bot flow health** (decision_log 24h + summary mới nhất)")
+        g1, g2, g3, g4, g5, g6 = st.columns(6)
+        g1.metric("Raw candidates (last summary)", _gt_flow.get("raw_candidates_count") if _gt_flow.get("raw_candidates_count") is not None else "—")
+        g2.metric("Signals fired", _gt_flow.get("signals_fired_count") if _gt_flow.get("signals_fired_count") is not None else "—")
+        g3.metric("Opened", _gt_flow.get("opened_count") if _gt_flow.get("opened_count") is not None else "—")
+        g4.metric("Soft blocked (last summary)", _gt_flow.get("soft_blocked_count") if _gt_flow.get("soft_blocked_count") is not None else "—")
+        g5.metric("Hard blocked (last summary)", _gt_flow.get("hard_blocked_count") if _gt_flow.get("hard_blocked_count") is not None else "—")
+        _stale_lbl = "ON" if _gt_impact.get("stale_candidate_warning_4h_active") else "off"
+        g6.metric("Stale candidate (4h)", _stale_lbl)
+
+        st.markdown("**2) Top blocking gates** (Phase 2: missed/protective từ `shadow_outcome` khi có follow-up)")
+        _top5 = _gt_rank[:5]
+        _rows2 = []
+        for x in _top5:
+            code = str(x.get("gate_code") or "")
+            row_pe = _gt_gates_cfg.get(code) if isinstance(_gt_gates_cfg.get(code), dict) else {}
+            _comp = x.get("score_components") if isinstance(x.get("score_components"), dict) else {}
+            _rows2.append(
+                {
+                    "gate_code": code,
+                    "block_share": x.get("block_share"),
+                    "overblocking_score": x.get("overblocking_score"),
+                    "missed": _comp.get("missed_opportunity_score"),
+                    "protective": _comp.get("protective_value"),
+                    "why_now": x.get("why_now"),
+                    "confidence": x.get("proposal_confidence"),
+                    "current_mode": row_pe.get("mode", "—"),
+                    "current_penalty": row_pe.get("penalty", "—"),
+                }
+            )
+        if _rows2:
+            st.dataframe(pd.DataFrame(_rows2), width="stretch", hide_index=True)
+        else:
+            st.caption("Chưa có sự kiện gate tunable trong cửa sổ (hoặc log trống).")
+
+        st.markdown("**3) Auto tuning actions** (proposal gần nhất — Phase 2: confidence / sample / coverage)")
+        _props = recent_proposals_from_store(limit=8)
+        if _props:
+            _prop_cols = []
+            for _p in _props:
+                _sc = _p.get("score_components") if isinstance(_p.get("score_components"), dict) else {}
+                _prop_cols.append(
+                    {
+                        "gate_code": _p.get("gate_code"),
+                        "proposal_confidence": _p.get("proposal_confidence") or _p.get("confidence"),
+                        "sample_size": _p.get("sample_size"),
+                        "followup_coverage": _p.get("followup_coverage"),
+                        "overblocking_score": _p.get("overblocking_score"),
+                        "reason_summary": (_p.get("reason_summary") or "")[:120],
+                    }
+                )
+            st.dataframe(pd.DataFrame(_prop_cols), width="stretch", hide_index=True)
+        else:
+            st.caption("Chưa có proposal trong `storage/gate_tuning_store.json`. Chạy `report_gate_tuning_candidates.py` để sinh.")
+
+        st.markdown("**4) Outcome by tier** (đóng lệnh — A/B/C từ `penalty_tier_at_entry`)")
+        _pname = portfolios[0].name if portfolios else "Paper Portfolio"
+        _tier_rep = tier_outcome_summary(db, portfolio_name=_pname, hours=168.0, fast_stop_minutes=15.0)
+        if _tier_rep.get("error"):
+            st.caption(_tier_rep["error"])
+        else:
+            _bt = _tier_rep.get("by_tier") or {}
+            _abc_keys = frozenset({"A", "B", "C", "C?"})
+            _abc = {k: v for k, v in _bt.items() if k in _abc_keys}
+            st.dataframe(pd.DataFrame(_abc) if _abc else pd.DataFrame(), width="stretch")
+
+        st.markdown("**5) Essential guardrails**")
+        _max_slots = (
+            int(_runtime_snap["max_concurrent_trades_effective"])
+            if _runtime_snap and _runtime_snap.get("max_concurrent_trades_effective") is not None
+            else int(settings.max_concurrent_trades)
+        )
+        _exq = _gt_af_root.get("exploration_quota") if isinstance(_gt_af_root.get("exploration_quota"), dict) else {}
+        _ex_max = int(_exq.get("max_concurrent_exploration_positions") or 0)
+        _ex_open = 0
+        for _op in open_positions:
+            try:
+                _meta = _json_ess.loads(getattr(_op, "thesis_metadata_json", None) or "{}")
+            except Exception:
+                _meta = {}
+            if isinstance(_meta, dict) and _meta.get("exploration_slot"):
+                _ex_open += 1
+        _daily_r_ess = 0.0
+        _port0 = db.scalar(select(Portfolio).where(Portfolio.name == "Paper Portfolio"))
+        if _port0:
+            _t0 = datetime.combine(date.today(), time.min)
+            _t1 = _t0 + timedelta(days=1)
+            _closed_td = list(
+                db.scalars(
+                    select(Trade).where(
+                        Trade.portfolio_id == _port0.id,
+                        Trade.action == "close",
+                        Trade.created_at >= _t0,
+                        Trade.created_at < _t1,
+                    )
+                )
+            )
+            _daily_r_ess = sum_daily_realized_r_from_trades(_closed_td)
+        _band = _af_snap.get("execution_band") if isinstance(_af_snap, dict) else None
+        if _band is None:
+            _band = _gt_flow.get("execution_band")
+        h1, h2, h3, h4, h5 = st.columns(5)
+        h1.metric("Open / max slots", f"{open_count} / {_max_slots}")
+        h2.metric("Exploration open / quota", f"{_ex_open} / {_ex_max}" if _ex_max else f"{_ex_open} / —")
+        h3.metric("Daily R (Paper, closes today)", f"{_daily_r_ess:+.2f} R")
+        h4.metric("Bot edge band (last AF snap)", str(_band) if _band is not None else "—")
+        h5.metric("Kill switch", "BẬT" if get_effective_kill_switch_enabled() else "TẮT")
+    except Exception as _ess_e:
+        st.caption(f"Essential ops / gate tuning: {_ess_e}")
+
     _SIZING_DETAIL_CODES = frozenset(
         {
             "BELOW_EXCHANGE_MIN_NOTIONAL",
@@ -1228,6 +1979,71 @@ with SessionLocal() as db:
             st.dataframe(pd.DataFrame(reentry_raw_log_table(_re_rows, hours=24, max_rows=100)), width="stretch")
     except Exception as _re_dash_e:
         st.caption(f"Re-entry analytics: {_re_dash_e}")
+
+    st.subheader("MR tradability validation (clamp + adaptive cooldown)")
+    st.caption(
+        "Cohort từ `entry_opened` (mean_reversion) + join đóng lệnh DB theo `open_trade_id`. "
+        "CLI: `python scripts/report_mr_tradability_validation.py` — "
+        "`docs/v9/validation_after_mr_tradability_fix.md` — "
+        "**Chính sách quyết định (advisory):** `docs/v9/mr_tradability_decision_policy.md` — "
+        "**Fingerprint + attribution:** `docs/v9/mr_tradability_config_fingerprint_and_attribution.md`."
+    )
+    try:
+        from core.observability.mr_tradability_validation import build_mr_tradability_validation_report
+
+        _mr_tv_pf = portfolios[0].name if portfolios else "Paper Portfolio"
+        _mr_tv = build_mr_tradability_validation_report(db, portfolio_name=_mr_tv_pf)
+        st.caption(_mr_tv.get("cohort_note", ""))
+        with st.expander("Config fingerprint (current, report-time)", expanded=False):
+            st.json(_mr_tv.get("config_fingerprint") or {})
+        _mr_w = _mr_tv.get("windows") or {}
+        _ca24 = (_mr_w.get("24h") or {}).get("compressor_attribution") or {}
+        _ca7 = (_mr_w.get("7d") or {}).get("compressor_attribution") or {}
+        st.markdown("**Top compressor stages** (MR `entry_rejected` sizing trace)")
+        _col_top_a, _col_top_b = st.columns(2)
+        with _col_top_a:
+            st.caption("24h")
+            st.json(
+                {
+                    "top_primary_compressor_stages": _ca24.get("top_primary_compressor_stages") or [],
+                    "top_first_stage_below_tradable": _ca24.get("top_first_stage_below_tradable") or [],
+                }
+            )
+        with _col_top_b:
+            st.caption("7d")
+            st.json(
+                {
+                    "top_primary_compressor_stages": _ca7.get("top_primary_compressor_stages") or [],
+                    "top_first_stage_below_tradable": _ca7.get("top_first_stage_below_tradable") or [],
+                }
+            )
+        _mr_ov = _mr_tv.get("overall_recommendation") or {}
+        _mr_st = str(_mr_ov.get("status") or "watch")
+        if _mr_st == "healthy":
+            st.success(f"**Advisory status: healthy** (window: `{_mr_ov.get('source_window')}`) — chỉ gợi ý, không tự sửa config.")
+        elif _mr_st == "warning":
+            st.warning(
+                f"**Advisory status: warning** (window: `{_mr_ov.get('source_window')}`) — xem lý do và suggested moves bên dưới."
+            )
+        else:
+            st.info(f"**Advisory status: watch** (window: `{_mr_ov.get('source_window')}`) — chờ thêm mẫu hoặc theo dõi.")
+        with st.expander("Overall recommendation (advisory only)", expanded=_mr_st != "healthy"):
+            st.json(_mr_ov)
+        _col_mr_a, _col_mr_b = st.columns(2)
+        with _col_mr_a:
+            st.markdown("**24h**")
+            st.json(_mr_w.get("24h") or {})
+        with _col_mr_b:
+            st.markdown("**7d**")
+            st.json(_mr_w.get("7d") or {})
+        _mr_gw: list[str] = []
+        for _mr_wv in _mr_w.values():
+            for _mr_g in _mr_wv.get("guardrails") or []:
+                _mr_gw.append(str(_mr_g.get("message") or _mr_g))
+        if _mr_gw:
+            st.warning("Guardrails: " + " | ".join(_mr_gw))
+    except Exception as _mr_tv_e:
+        st.caption(f"MR tradability validation: {_mr_tv_e}")
 
     st.subheader("MR filter — decision-grade analytics")
     try:
@@ -1897,7 +2713,12 @@ Dashboard chỉ **xem** tín hiệu và lệnh theo dữ liệu hiện tại; vi
                             p.is_open = False
                             if getattr(p, "closed_at", None) is None:
                                 p.closed_at = datetime.utcnow()
-                            db.add(Trade(
+                            _open_d = db.scalar(
+                                select(Trade)
+                                .where(Trade.position_id == p.id, Trade.action == "open")
+                                .order_by(Trade.id.asc())
+                            )
+                            _ct_d = Trade(
                                 portfolio_id=p.portfolio_id,
                                 position_id=p.id,
                                 symbol=p.symbol,
@@ -1910,7 +2731,9 @@ Dashboard chỉ **xem** tín hiệu và lệnh theo dữ liệu hiện tại; vi
                                 pnl_usd=0.0,
                                 note="Đồng bộ từ Binance: không còn vị thế trên sàn",
                                 capital_bucket=normalize_bucket(getattr(p, "capital_bucket", None)),
-                            ))
+                            )
+                            copy_execution_kpi_open_to_close(_ct_d, _open_d)
+                            db.add(_ct_d)
                             closed_count += 1
                     db.flush()
                     added_count = 0
@@ -2261,6 +3084,13 @@ Dashboard chỉ **xem** tín hiệu và lệnh theo dữ liệu hiện tại; vi
         profit_cfg = _load_resolved()
         with st.expander("Profit Layer Decision (công thức & config)", expanded=False):
             st.markdown("**Công thức size:** `base_size × confidence_mult × regime_score × strategy_weight × portfolio_heat_mult`; volatility guard block/reduce trước risk.")
+            st.caption(
+                "**Regime multiplier** trên bảng ứng viên = `get_regime_score(regime, profit_cfg, strategy_name=…)` "
+                "từ `profit.active.json` (đã merge profile MR + overlay): "
+                "ưu tiên `sizing.regime_scores_by_strategy.<strategy>.<regime>`, "
+                "không có thì `sizing.regime_scores` merge default (risk_off **0.55**, không còn legacy 0.4 khi `regime_scores` rỗng). "
+                "`regime_strategy.v1.json` chỉ thứ tự strategy theo regime — **không** chứa điểm regime sizing."
+            )
             if profit_cfg.get("sizing"):
                 st.json(profit_cfg["sizing"])
             if profit_cfg.get("volatility_guard"):

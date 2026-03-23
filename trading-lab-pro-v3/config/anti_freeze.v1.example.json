@@ -1,0 +1,89 @@
+{
+  "version": 1,
+  "enabled": true,
+  "metrics": {
+    "include_in_cycle_summary": true
+  },
+  "exploration_symbols_allowlist": ["BTCUSDT", "ETHUSDT", "SOLUSDT"],
+  "mean_reversion": {
+    "downgrade_instead_of_reject": false,
+    "downgrade_size_mult": 0.35,
+    "anti_freeze_no_scale_in": true
+  },
+  "reject_classification": {
+    "hard_reason_codes": [
+      "VOLATILITY_GUARD_BLOCK",
+      "PRE_SIZING_BELOW_MIN_EXECUTABLE",
+      "KILL_SWITCH_ACTIVE",
+      "DATA_ERROR"
+    ],
+    "soft_reason_codes": [
+      "BOT_EDGE_MIN_SCORE",
+      "ENTRY_COOLDOWN",
+      "ADAPTIVE_REENTRY_STRICT_FAIL",
+      "COMBO_BLOCKED_EDGE",
+      "CANDIDATE_LOW_PLANNED_R",
+      "MR_NO_REVERSAL_CONFIRMATION",
+      "CONTEXT_GATE_RECENT_MOVE",
+      "CONTEXT_GATE_PULLBACK",
+      "CONTEXT_GATE_NATIVE",
+      "ENTRY_EXTENDED_CANDLE",
+      "ENTRY_CHASE_TOP",
+      "ENTRY_WEAK_BODY",
+      "ENTRY_LOW_VOLUME_SPIKE",
+      "ENTRY_FAR_FROM_VWAP",
+      "ENTRY_NO_KLINES",
+      "SCALE_IN_REJECTED"
+    ]
+  },
+  "no_trade_watchdog": {
+    "enabled": true,
+    "hours_no_signals_fired": 2.0,
+    "hours_no_entry_opened": 8.0,
+    "hours_stale_candidates": 4.0,
+    "relax_min_signal_pct": 8.0,
+    "override_ttl_minutes": 90,
+    "min_relaxed_floor": 0.42,
+    "stages": [
+      {
+        "relax_min_signal_pct": 8.0,
+        "override_ttl_minutes": 90,
+        "min_relaxed_floor": 0.42,
+        "exploration_size_mult": 1.0,
+        "exploration_ttl_minutes": 60
+      },
+      {
+        "relax_min_signal_pct": 12.0,
+        "override_ttl_minutes": 120,
+        "min_relaxed_floor": 0.4,
+        "exploration_size_mult": 1.05,
+        "exploration_ttl_minutes": 90
+      }
+    ]
+  },
+  "edge_slope": {
+    "enabled": false,
+    "normal_min": 0.62,
+    "bands": [
+      { "min_bot_edge_score": 0.62, "band": "normal", "min_signal_delta": 0.0, "risk_mult_scale": 1.0 },
+      { "min_bot_edge_score": 0.56, "band": "slightly_defensive", "min_signal_delta": 0.03, "risk_mult_scale": 0.92 },
+      { "min_bot_edge_score": 0.5, "band": "reduced_size", "min_signal_delta": 0.01, "risk_mult_scale": 0.85 },
+      { "min_bot_edge_score": 0.44, "band": "exploration_only", "min_signal_delta": -0.06, "risk_mult_scale": 0.5 },
+      { "min_bot_edge_score": 0.0, "band": "shadow_only", "min_signal_delta": -0.08, "risk_mult_scale": 0.25 }
+    ]
+  },
+  "shadow_mode": {
+    "enabled": false,
+    "log_on_bot_edge_reject": true,
+    "followup_enabled": false
+  },
+  "penalty_engine": {
+    "enabled": false
+  },
+  "portfolio_targets_pct": {
+    "exploitation": 60,
+    "exploration": 15,
+    "reserve": 25,
+    "note": "Gợi ý §12 — chưa auto-điều chỉnh capital_split core/fast"
+  }
+}

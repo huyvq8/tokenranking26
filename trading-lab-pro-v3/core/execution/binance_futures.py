@@ -13,9 +13,11 @@ from datetime import datetime
 from urllib.parse import urlencode
 
 import httpx
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from core.config import settings
+from core.risk.execution_kpi import copy_execution_kpi_open_to_close
 from core.portfolio.models import Portfolio, Position, Trade
 from core.risk.daily_r import MIN_RISK_USD_FOR_R_AGGREGATION
 from core.risk.trade_r_metrics import attach_open_trade_risk_fields
@@ -597,6 +599,11 @@ class BinanceFuturesExecutor:
         if risk_usd is not None and float(risk_usd) < MIN_RISK_USD_FOR_R_AGGREGATION:
             risk_usd = None
         bpart = normalize_bucket(getattr(position, "capital_bucket", None))
+        open_row_b = db.scalar(
+            select(Trade)
+            .where(Trade.position_id == position.id, Trade.action == "open")
+            .order_by(Trade.id.asc())
+        )
         trade = Trade(
             portfolio_id=position.portfolio_id,
             position_id=position.id,
@@ -612,6 +619,7 @@ class BinanceFuturesExecutor:
             note=note or "Partial TP (Binance reduceOnly)",
             capital_bucket=bpart,
         )
+        copy_execution_kpi_open_to_close(trade, open_row_b)
         db.add(trade)
         db.flush()
         _BALANCE_CACHE.pop(getattr(self, "base_url", "") or "", None)

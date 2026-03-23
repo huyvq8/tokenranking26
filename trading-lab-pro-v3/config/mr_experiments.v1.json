@@ -2,9 +2,9 @@
   "version": 1,
   "enabled": true,
   "require_paper_execution": true,
-  "comment": "Khi enabled=true và require_paper_execution=true: chỉ áp dụng khi Worker KHÔNG đánh Binance thật (paper). Không ghi đè profit.active.json / candidate_quality mặc định trên live.",
+  "comment": "Khi enabled=true và require_paper_execution=true: chỉ áp dụng khi Worker KHÔNG đánh Binance thật (paper). Không ghi đè profit.active.json / candidate_quality mặc định trên live. Nhẹ: paper R floor hơi thấp + loose reversal merge.",
   "mr_min_planned_r_default": 1.0,
-  "mr_min_planned_r_paper_bucket": 0.9,
+  "mr_min_planned_r_paper_bucket": 0.88,
   "reversal_confirmation_strict_paper_experiment": false,
   "comment_strict": "false = merge loose_reversal_overrides (paper bucket mềm hơn); true = merge strict_reversal_overrides",
   "strict_reversal_overrides": {

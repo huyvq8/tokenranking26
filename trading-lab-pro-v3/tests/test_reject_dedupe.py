@@ -19,6 +19,7 @@ def test_classify_buckets():
     assert classify_entry_reject("MR_NO_REVERSAL_CONFIRMATION") == "good_reject"
     assert classify_entry_reject("STOP_DISTANCE_TOO_TIGHT") == "good_reject"
     assert classify_entry_reject("PRE_SIZING_BELOW_MIN_EXECUTABLE") == "sizing_reject"
+    assert classify_entry_reject("PRE_BRAIN_TRADABILITY_GUARD") == "sizing_reject"
 
 
 def test_dedupe_same_state_skips_second():

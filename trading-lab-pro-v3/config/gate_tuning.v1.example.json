@@ -1,0 +1,13 @@
+{
+  "version": 2,
+  "automation_mode": "recommend_only",
+  "weights": {
+    "w_block_share": 0.35,
+    "w_stale_pressure": 0.2,
+    "w_missed_opportunity": 0.3,
+    "w_protective_value": 0.25
+  },
+  "min_overblocking_score_for_proposal": 0.12,
+  "max_proposals_per_run": 5,
+  "note": "Phase 2 scoring (gate_tuning_phase_2_scoring.md). Copy to gate_tuning.v1.json. Shadow follow-up improves missed/protective coverage."
+}

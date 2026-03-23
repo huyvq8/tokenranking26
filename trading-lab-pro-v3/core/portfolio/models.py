@@ -90,6 +90,8 @@ class Trade(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     brain_cycle_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
     decision_trace_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    # JSON: core.risk.execution_kpi.execution_kpi_dict_from_signal — copied open→close for outcomes
+    execution_kpi_json: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     portfolio: Mapped["Portfolio"] = relationship(back_populates="trades")
 

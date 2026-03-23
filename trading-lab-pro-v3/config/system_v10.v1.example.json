@@ -1,0 +1,84 @@
+{
+  "version": 1,
+  "enabled": false,
+  "scanner": {
+    "comment": "Scope rộng: universe / opportunity signals — không bằng execution list",
+    "use_wide_symbol_universe": false,
+    "max_scan_symbols_soft_cap": 200,
+    "persist_scan_snapshot_path": "data/system_v10_scan_snapshot.json"
+  },
+  "execution": {
+    "comment": "Scope hẹp: symbol được phép đánh giá mở lệnh trong cycle",
+    "inherit_from_universe_v9_execution_symbols": true,
+    "max_concurrent_evaluate_per_cycle": null,
+    "apply_opportunity_ranking": false
+  },
+  "phase3_opportunity_ranking": {
+    "enabled": false,
+    "weights": {
+      "strategy_score": 0.35,
+      "tradability_score": 0.2,
+      "execution_readiness_score": 0.2,
+      "penalty_tier_score": 0.1,
+      "portfolio_fit_score": 0.15
+    },
+    "top_n_all_strategy": 30,
+    "top_n_execution_scope": 20,
+    "missed_min_final_score": 0.45,
+    "top_n_missed": 15,
+    "advisory_portfolio_fit_default": 0.75
+  },
+  "phase35_ranking_validation": {
+    "comment": "Đối chiếu ranked snapshot vs decision_log — chỉ observability / dashboard",
+    "enabled": false,
+    "windows_hours": [24, 168],
+    "top_reject_codes_n": 12,
+    "top_blocked_list_n": 15
+  },
+  "phase4a_advisory_router": {
+    "comment": "Chọn advisory best mỗi cycle — chỉ log + file; không đổi execution",
+    "enabled": false,
+    "why_not_chosen_peer_n": 8,
+    "reason_tags_limit": 12,
+    "ranking_validation_windows_hours": [24],
+    "include_ranking_validation": true,
+    "top_reject_codes_n": 8,
+    "top_blocked_list_n": 10,
+    "persist_last_path": "storage/system_v10_advisory_last.json"
+  },
+  "phase4b_advisory_outcome_comparison": {
+    "comment": "So proxy return advisory vs execution từ decision_log + klines",
+    "enabled": false,
+    "horizons_minutes": [15, 60, 240],
+    "tie_epsilon_pct": 0.00015,
+    "max_advisory_events": 200,
+    "klines_limit": 120,
+    "max_missed_outperform_samples": 50
+  },
+  "risk_tradability": {
+    "enabled": false,
+    "executable_floor_usd_source": "profit.active.json:sizing.internal_min_trade_usd",
+    "forbid_silent_below_floor": true,
+    "require_explicit_reject_stage": true,
+    "reject_reason_must_include_stage": true
+  },
+  "gates": {
+    "taxonomy_enabled": false,
+    "groups": {
+      "setup_validity": ["candidate_quality", "strategy_evaluate", "entry_zone", "mr_reversal"],
+      "execution_safety": ["volatility_guard", "bot_edge", "anti_freeze", "exchange_min_notional"],
+      "portfolio_intelligence": ["allocation", "exploration_quota", "heat", "consecutive_loss"]
+    }
+  },
+  "portfolio_allocation": {
+    "enabled": false,
+    "core_slots_max": null,
+    "exploration_slots_max": null,
+    "per_strategy_max_open": {}
+  },
+  "learning": {
+    "advisory_only": true,
+    "auto_apply_tuning": false,
+    "gate_tuning_phase3_auto_apply": false
+  }
+}
